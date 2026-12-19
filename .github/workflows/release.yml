@@ -1,0 +1,309 @@
+name: Release tros for Windows x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Версия релиза (например, v0.1.0-beta)"
+        required: true
+        default: "v0.1.0-beta"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag }}
+  FLUTTER_VERSION: "3.50.3"
+  GO_VERSION: "1.26.4"
+  RELEASE_DIR: build/windows/x64/runner/Release
+
+jobs:
+  build:
+    name: Build Windows x64
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release version
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $manifest = Get-Content -LiteralPath 'pubspec.yaml' -Raw
+
+          if ($manifest -cnotmatch '(?m)^version:[ \t]*([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9]+)?[ \t]*\r?$') {
+            throw "Could not read the version from pubspec.yaml"
+          }
+
+          $expectedTag = "v$($Matches[1])"
+
+          if ($env:TAG -cne $expectedTag) {
+            throw "Version mismatch. Expected $expectedTag, received $env:TAG"
+          }
+
+          $existingTag = git tag --list $env:TAG
+
+          if ($existingTag) {
+            $tagCommit = git rev-list -n 1 "refs/tags/$env:TAG"
+
+            if ($tagCommit -ne $env:GITHUB_SHA) {
+              throw "This tag already points to a different commit"
+            }
+          }
+
+          Write-Host "Release version $env:TAG"
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: native/windows_service/go.sum
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Enable Windows desktop support
+        run: flutter config --enable-windows-desktop
+
+      - name: Build tros-service
+        env:
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          New-Item -ItemType Directory -Force -Path 'native/cores' | Out-Null
+
+          go -C native/windows_service build -trimpath -o ../cores/tros-service.exe .
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to build tros-service"
+          }
+
+          $service = Get-Item -LiteralPath 'native/cores/tros-service.exe'
+
+          if ($service.Length -eq 0) {
+            throw "The service executable is empty"
+          }
+
+          Write-Host "tros-service.exe built successfully"
+
+      - name: Install Flutter dependencies
+        run: flutter pub get --enforce-lockfile
+
+      - name: Build Flutter application
+        run: flutter build windows --release --no-pub
+
+      - name: Verify release bundle
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = $env:RELEASE_DIR
+
+          $requiredFiles = @(
+            'tros.exe'
+            'flutter_windows.dll'
+            'cnativeapi.dll'
+            'data/icudtl.dat'
+            'data/app.so'
+            'data/flutter_assets/AssetManifest.bin'
+            'data/flutter_assets/assets/brand/mark.svg'
+            'data/flutter_assets/assets/brand/rope.mesh'
+            'data/flutter_assets/assets/brand/braid.png'
+            'data/flutter_assets/assets/brand/sing.svg'
+            'data/flutter_assets/assets/brand/xray.svg'
+            'data/flutter_assets/assets/brand/mihomo.svg'
+            'data/flutter_assets/assets/brand/amnezia.svg'
+            'data/flutter_assets/assets/fonts/inter-400.ttf'
+            'data/flutter_assets/assets/fonts/inter-500.ttf'
+            'data/flutter_assets/assets/fonts/inter-600.ttf'
+            'data/flutter_assets/assets/fonts/plex-400.ttf'
+            'data/flutter_assets/assets/icons/tros_tray_active.ico'
+            'data/flutter_assets/assets/icons/tros_tray_idle.ico'
+            'data/flutter_assets/assets/licenses/inter.txt'
+            'data/flutter_assets/assets/licenses/plex.txt'
+            'data/flutter_assets/assets/licenses/lucide.txt'
+            'cores/tros-service.exe'
+          )
+
+          foreach ($file in $requiredFiles) {
+            $path = Join-Path $release $file
+
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Missing release file: $file"
+            }
+
+            if ((Get-Item -LiteralPath $path).Length -eq 0) {
+              throw "Empty release file: $file"
+            }
+          }
+
+          $sourceHash = (Get-FileHash -LiteralPath 'native/cores/tros-service.exe' -Algorithm SHA256).Hash
+          $bundledHash = (Get-FileHash -LiteralPath (Join-Path $release 'cores/tros-service.exe') -Algorithm SHA256).Hash
+
+          if ($sourceHash -ne $bundledHash) {
+            throw "Bundled Windows service does not match the compiled executable"
+          }
+
+          Write-Host "Release bundle verified successfully"
+
+      - name: Create portable ZIP archive
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $release = (Resolve-Path -LiteralPath $env:RELEASE_DIR).Path
+          $name = "tros-$env:TAG-windows-x64"
+
+          New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
+
+          $archive = Join-Path $env:GITHUB_WORKSPACE "dist/$name.zip"
+
+          Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $release 'LICENSE')
+
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $release,
+            $archive,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+          )
+
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($archive)
+
+          try {
+            foreach ($file in @('tros.exe', 'flutter_windows.dll', 'data/app.so', 'cores/tros-service.exe', 'LICENSE')) {
+              if ($null -eq $zip.GetEntry($file)) {
+                throw "Missing archive entry: $file"
+              }
+            }
+
+            Write-Host "Archive contains $($zip.Entries.Count) files"
+          }
+          finally {
+            $zip.Dispose()
+          }
+
+          $size = [math]::Round((Get-Item -LiteralPath $archive).Length / 1MB, 2)
+
+          Write-Host "Created $name.zip ($size MiB)"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tros-windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tros-windows-x64
+          path: dist
+
+      - name: Generate SHA-256 checksum
+        working-directory: dist
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          archive="tros-${TAG}-windows-x64.zip"
+
+          sha256sum "$archive" > "${archive}.sha256"
+          sha256sum --check "${archive}.sha256"
+
+      - name: Publish GitHub Release
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          archive="tros-${TAG}-windows-x64.zip"
+          flags=()
+
+          if [[ "$TAG" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+
+          cat > release-notes.md <<'EOF'
+          ## tros for Windows x64
+
+          A network client for Windows. Manage server profiles, configure routing rules and control connections from one window.
+
+          > [!IMPORTANT]
+          > This is an early beta. A security audit of the source code is currently underway.
+
+          ### Installation
+
+          1. Download the Windows x64 ZIP archive below.
+          2. Extract the entire archive into a separate folder.
+          3. Run `tros.exe`.
+          4. Open **Settings → Engine & cores**.
+          5. Install the required core and Windows background service.
+          6. Import your server configuration or subscription.
+
+          The Windows service is included in the archive. Third-party cores are distributed separately.
+
+          ---
+
+          ## tros для Windows x64
+
+          Сетевой клиент для Windows. Управляйте профилями серверов, настраивайте маршрутизацию трафика и контролируйте подключения в одном окне.
+
+          > [!IMPORTANT]
+          > Это ранняя бета-версия. Сейчас мы проводим аудит безопасности исходного кода.
+
+          ### Установка
+
+          1. Скачайте ZIP-архив для Windows x64.
+          2. Полностью распакуйте архив в отдельную папку.
+          3. Запустите `tros.exe`.
+          4. Откройте **Настройки → Движок и ядра**.
+          5. Установите необходимое ядро и фоновую службу Windows.
+          6. Импортируйте конфигурацию сервера или подписку.
+
+          Служба Windows включена в архив. Сторонние ядра распространяются отдельно.
+
+          ---
+
+          [Website / Сайт](https://tros.run/)
+          EOF
+
+          gh release create "$TAG" \
+            "$archive" \
+            "${archive}.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "tros ${TAG}" \
+            --notes-file release-notes.md \
+            "${flags[@]}"
