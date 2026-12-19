@@ -26,13 +26,17 @@ jobs:
   build:
     name: Build Windows x64
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     defaults:
       run:
         shell: pwsh
 
     steps:
+      # --------------------------------------------------
+      # Repository
+      # --------------------------------------------------
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -45,11 +49,24 @@ jobs:
 
           $manifest = Get-Content -LiteralPath 'pubspec.yaml' -Raw
 
-          if ($manifest -cnotmatch '(?m)^version:[ \t]*([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9]+)?[ \t]*\r?$') {
+          $pattern = '(?m)^version:[ \t]*(?<version>(?<numeric>[0-9]+\.[0-9]+\.[0-9]+)(?:-[0-9A-Za-z.-]+)?)(?:\+(?<build>[0-9]+))?[ \t]*\r?$'
+
+          $match = [regex]::Match($manifest, $pattern)
+
+          if (-not $match.Success) {
             throw "Could not read the version from pubspec.yaml"
           }
 
-          $expectedTag = "v$($Matches[1])"
+          $version = $match.Groups['version'].Value
+          $numeric = $match.Groups['numeric'].Value
+          $build = $match.Groups['build'].Value
+
+          if ([string]::IsNullOrWhiteSpace($build)) {
+            $build = '0'
+          }
+
+          $expectedTag = "v$version"
+          $fileVersion = "$numeric.$build"
 
           if ($env:TAG -cne $expectedTag) {
             throw "Version mismatch. Expected $expectedTag, received $env:TAG"
@@ -65,7 +82,17 @@ jobs:
             }
           }
 
-          Write-Host "Release version $env:TAG"
+          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "FILE_VERSION=$fileVersion" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ARTIFACT_NAME=tros-$env:TAG-windows-x64" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          Write-Host "Release tag: $env:TAG"
+          Write-Host "Application version: $version"
+          Write-Host "Windows file version: $fileVersion"
+
+      # --------------------------------------------------
+      # Environment
+      # --------------------------------------------------
 
       - name: Set up Go
         uses: actions/setup-go@v6
@@ -83,6 +110,43 @@ jobs:
 
       - name: Enable Windows desktop support
         run: flutter config --enable-windows-desktop
+
+      - name: Set up Inno Setup
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+
+          if (-not (Test-Path -LiteralPath $iscc)) {
+            Write-Host "Installing Inno Setup..."
+
+            choco install innosetup --yes --no-progress
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to install Inno Setup"
+            }
+          }
+
+          if (-not (Test-Path -LiteralPath $iscc)) {
+            $compiler = Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue
+
+            if ($compiler) {
+              $iscc = $compiler.Source
+            } else {
+              throw "Inno Setup compiler was not found"
+            }
+          }
+
+          $compilerVersion = (Get-Item -LiteralPath $iscc).VersionInfo
+
+          Write-Host "Inno Setup compiler: $iscc"
+          Write-Host "Inno Setup version: $($compilerVersion.FileVersion)"
+
+          "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      # --------------------------------------------------
+      # Windows service
+      # --------------------------------------------------
 
       - name: Build tros-service
         env:
@@ -105,7 +169,13 @@ jobs:
             throw "The service executable is empty"
           }
 
-          Write-Host "tros-service.exe built successfully"
+          $size = [math]::Round($service.Length / 1MB, 2)
+
+          Write-Host "tros-service.exe built successfully ($size MiB)"
+
+      # --------------------------------------------------
+      # Flutter application
+      # --------------------------------------------------
 
       - name: Install Flutter dependencies
         run: flutter pub get --enforce-lockfile
@@ -116,6 +186,7 @@ jobs:
       - name: Verify release bundle
         run: |
           $ErrorActionPreference = 'Stop'
+
           $release = $env:RELEASE_DIR
 
           $requiredFiles = @(
@@ -156,27 +227,96 @@ jobs:
             }
           }
 
-          $sourceHash = (Get-FileHash -LiteralPath 'native/cores/tros-service.exe' -Algorithm SHA256).Hash
-          $bundledHash = (Get-FileHash -LiteralPath (Join-Path $release 'cores/tros-service.exe') -Algorithm SHA256).Hash
+          $sourceHash = (
+            Get-FileHash -LiteralPath 'native/cores/tros-service.exe' -Algorithm SHA256
+          ).Hash
+
+          $bundledHash = (
+            Get-FileHash -LiteralPath (Join-Path $release 'cores/tros-service.exe') -Algorithm SHA256
+          ).Hash
 
           if ($sourceHash -ne $bundledHash) {
-            throw "Bundled Windows service does not match the compiled executable"
+            throw "Bundled service does not match the compiled executable"
           }
 
           Write-Host "Release bundle verified successfully"
+
+      # --------------------------------------------------
+      # Distribution files
+      # --------------------------------------------------
+
+      - name: Prepare distribution
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
+
+          Copy-Item `
+            -LiteralPath 'LICENSE' `
+            -Destination (Join-Path $env:RELEASE_DIR 'LICENSE')
+
+          Write-Host "Distribution directory prepared"
+
+      # --------------------------------------------------
+      # Inno Setup installer
+      # --------------------------------------------------
+
+      - name: Build Windows installer
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $script = (
+            Resolve-Path -LiteralPath 'windows/installer/tros.iss'
+          ).Path
+
+          $output = (
+            Resolve-Path -LiteralPath 'dist'
+          ).Path
+
+          $arguments = @(
+            "/DMyAppVersion=$env:APP_VERSION"
+            "/DMyFileVersion=$env:FILE_VERSION"
+            "/O$output"
+            "/F$env:ARTIFACT_NAME-setup"
+            $script
+          )
+
+          & $env:ISCC_PATH @arguments
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compilation failed"
+          }
+
+          $installer = Join-Path $output "$env:ARTIFACT_NAME-setup.exe"
+
+          if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+            throw "Installer was not created"
+          }
+
+          $file = Get-Item -LiteralPath $installer
+
+          if ($file.Length -eq 0) {
+            throw "Installer is empty"
+          }
+
+          $size = [math]::Round($file.Length / 1MB, 2)
+
+          Write-Host "Installer created successfully"
+          Write-Host "$($file.Name) ($size MiB)"
+
+      # --------------------------------------------------
+      # Portable ZIP
+      # --------------------------------------------------
 
       - name: Create portable ZIP archive
         run: |
           $ErrorActionPreference = 'Stop'
 
           $release = (Resolve-Path -LiteralPath $env:RELEASE_DIR).Path
-          $name = "tros-$env:TAG-windows-x64"
 
-          New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
-
-          $archive = Join-Path $env:GITHUB_WORKSPACE "dist/$name.zip"
-
-          Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $release 'LICENSE')
+          $archive = Join-Path `
+            $env:GITHUB_WORKSPACE `
+            "dist/$env:ARTIFACT_NAME.zip"
 
           [System.IO.Compression.ZipFile]::CreateFromDirectory(
             $release,
@@ -188,57 +328,92 @@ jobs:
           $zip = [System.IO.Compression.ZipFile]::OpenRead($archive)
 
           try {
-            foreach ($file in @('tros.exe', 'flutter_windows.dll', 'data/app.so', 'cores/tros-service.exe', 'LICENSE')) {
+            $requiredEntries = @(
+              'tros.exe'
+              'flutter_windows.dll'
+              'cnativeapi.dll'
+              'data/app.so'
+              'data/icudtl.dat'
+              'cores/tros-service.exe'
+              'LICENSE'
+            )
+
+            foreach ($file in $requiredEntries) {
               if ($null -eq $zip.GetEntry($file)) {
                 throw "Missing archive entry: $file"
               }
             }
 
-            Write-Host "Archive contains $($zip.Entries.Count) files"
+            Write-Host "Archive contains $($zip.Entries.Count) entries"
           }
           finally {
             $zip.Dispose()
           }
 
-          $size = [math]::Round((Get-Item -LiteralPath $archive).Length / 1MB, 2)
+          $size = [math]::Round(
+            (Get-Item -LiteralPath $archive).Length / 1MB,
+            2
+          )
 
-          Write-Host "Created $name.zip ($size MiB)"
+          Write-Host "Portable ZIP created successfully ($size MiB)"
 
-      - name: Upload release artifact
+      # --------------------------------------------------
+      # Upload build artifacts
+      # --------------------------------------------------
+
+      - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: tros-windows-x64
-          path: dist/*.zip
+          path: |
+            dist/*.exe
+            dist/*.zip
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+
+  # ------------------------------------------------------
+  # GitHub Release
+  # ------------------------------------------------------
 
   release:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     permissions:
       contents: write
 
     steps:
-      - name: Download release artifact
+      - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
           name: tros-windows-x64
           path: dist
 
-      - name: Generate SHA-256 checksum
+      - name: Generate and verify SHA-256 checksums
         working-directory: dist
         shell: bash
         run: |
           set -euo pipefail
 
-          archive="tros-${TAG}-windows-x64.zip"
+          name="tros-${TAG}-windows-x64"
 
-          sha256sum "$archive" > "${archive}.sha256"
-          sha256sum --check "${archive}.sha256"
+          for file in "${name}-setup.exe" "${name}.zip"; do
+            if [[ ! -s "$file" ]]; then
+              echo "Missing or empty file: $file"
+              exit 1
+            fi
+
+            sha256sum "$file" > "${file}.sha256"
+            sha256sum --check "${file}.sha256"
+          done
+
+          unzip -tq "${name}.zip"
+
+          echo "All release artifacts verified"
+          ls -lh
 
       - name: Publish GitHub Release
         working-directory: dist
@@ -248,7 +423,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          archive="tros-${TAG}-windows-x64.zip"
+          name="tros-${TAG}-windows-x64"
           flags=()
 
           if [[ "$TAG" == *-* ]]; then
@@ -263,16 +438,24 @@ jobs:
           > [!IMPORTANT]
           > This is an early beta. A security audit of the source code is currently underway.
 
-          ### Installation
+          ### Downloads
 
-          1. Download the Windows x64 ZIP archive below.
-          2. Extract the entire archive into a separate folder.
-          3. Run `tros.exe`.
+          | File | Description |
+          | --- | --- |
+          | `*-setup.exe` | Windows installer with desktop and Start menu shortcuts. Recommended for most users. |
+          | `*.zip` | Portable version. Extract the entire archive and run `tros.exe`. |
+          | `*.sha256` | SHA-256 checksums for verifying downloaded files. |
+
+          ### Getting started
+
+          1. Download and run the Windows installer.
+          2. Follow the installation wizard.
+          3. Launch tros.
           4. Open **Settings → Engine & cores**.
           5. Install the required core and Windows background service.
           6. Import your server configuration or subscription.
 
-          The Windows service is included in the archive. Third-party cores are distributed separately.
+          The Windows service executable is included. Third-party cores are distributed separately.
 
           ---
 
@@ -283,16 +466,24 @@ jobs:
           > [!IMPORTANT]
           > Это ранняя бета-версия. Сейчас мы проводим аудит безопасности исходного кода.
 
-          ### Установка
+          ### Загрузка
 
-          1. Скачайте ZIP-архив для Windows x64.
-          2. Полностью распакуйте архив в отдельную папку.
-          3. Запустите `tros.exe`.
+          | Файл | Описание |
+          | --- | --- |
+          | `*-setup.exe` | Установщик Windows с ярлыками на рабочем столе и в меню «Пуск». Рекомендуется большинству пользователей. |
+          | `*.zip` | Портативная версия. Полностью распакуйте архив и запустите `tros.exe`. |
+          | `*.sha256` | Контрольные суммы SHA-256 для проверки целостности файлов. |
+
+          ### Первый запуск
+
+          1. Скачайте и запустите установщик Windows.
+          2. Следуйте инструкциям мастера установки.
+          3. Запустите tros.
           4. Откройте **Настройки → Движок и ядра**.
           5. Установите необходимое ядро и фоновую службу Windows.
           6. Импортируйте конфигурацию сервера или подписку.
 
-          Служба Windows включена в архив. Сторонние ядра распространяются отдельно.
+          Исполняемый файл службы Windows включён в комплект. Сторонние ядра распространяются отдельно.
 
           ---
 
@@ -300,8 +491,10 @@ jobs:
           EOF
 
           gh release create "$TAG" \
-            "$archive" \
-            "${archive}.sha256" \
+            "${name}-setup.exe" \
+            "${name}-setup.exe.sha256" \
+            "${name}.zip" \
+            "${name}.zip.sha256" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "tros ${TAG}" \
