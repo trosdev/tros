@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:window_manager/window_manager.dart';
 
+import 'app/app_updates.dart';
 import 'app/l10n.dart';
 import 'app/providers.dart';
 import 'data/services/local_crash_logger.dart';
@@ -38,9 +39,18 @@ Future<void> main(List<String> args) async {
     return false;
   };
 
-  final startMinimized =
-      args.contains('--minimized') || initialSettings.startMinimized;
-  runApp(ProviderScope(child: TrosApp(startMinimized: startMinimized)));
+  final afterUpdate = Platform.isWindows && args.contains('--after-update');
+  final startMinimized = !afterUpdate &&
+      (args.contains('--minimized') || initialSettings.startMinimized);
+  runApp(ProviderScope(
+    overrides: [
+      if (afterUpdate)
+        resumeAfterUpdateProvider.overrideWithValue(args.contains('--resume-session')),
+      if (afterUpdate && args.contains('--update-failed'))
+        updateRolledBackProvider.overrideWithValue(true),
+    ],
+    child: TrosApp(startMinimized: startMinimized),
+  ));
 }
 
 class TrosApp extends ConsumerStatefulWidget {
@@ -52,20 +62,23 @@ class TrosApp extends ConsumerStatefulWidget {
   ConsumerState<TrosApp> createState() => _TrosAppState();
 }
 
-class _TrosAppState extends ConsumerState<TrosApp> {
+class _TrosAppState extends ConsumerState<TrosApp> with WidgetsBindingObserver {
   final _navigatorKey = GlobalKey<NavigatorState>();
   WindowsTrayService? _tray;
   Window? _window;
   ListenerId? _windowListenerId;
   bool _quitting = false;
   bool _closeDialogOpen = false;
+  bool get _installing =>
+      Platform.isWindows && ref.read(appUpdatesProvider).installing;
 
   @override
   void initState() {
     super.initState();
     if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+      WidgetsBinding.instance.addObserver(this);
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        unawaited(_configureDesktopWindowAndTray());
+        if (mounted) unawaited(_configureDesktopWindowAndTray());
       });
     }
   }
@@ -74,6 +87,7 @@ class _TrosAppState extends ConsumerState<TrosApp> {
     if (Platform.isWindows) {
       _tray = WindowsTrayService(
         onToggleConnect: () async {
+          if (_quitting || _installing) return;
           final st = ref.read(trosProvider);
           final holdLocked = st.runtime.phase.isActive &&
               st.settings.killSwitch &&
@@ -96,7 +110,7 @@ class _TrosAppState extends ConsumerState<TrosApp> {
       );
     }
 
-    for (var attempt = 0; attempt < 10; attempt++) {
+    for (var attempt = 0; mounted && attempt < 10; attempt++) {
       try {
         final window = WindowManager.instance.getCurrent();
         if (window != null) {
@@ -111,11 +125,10 @@ class _TrosAppState extends ConsumerState<TrosApp> {
 
           if (widget.startMinimized) {
             window.hide();
-            ref.read(trosProvider.notifier).setUiVisible(false);
           } else {
             window.focus();
-            ref.read(trosProvider.notifier).setUiVisible(true);
           }
+          _syncWindowVisibility();
           return;
         }
       } catch (_) {}
@@ -123,9 +136,22 @@ class _TrosAppState extends ConsumerState<TrosApp> {
     }
   }
 
+  // A second launch can show the existing HWND directly from main.cpp.
+  // Read the current window state even if a queued event arrives late.
+  void _syncWindowVisibility() {
+    final window = _window;
+    if (!mounted || _quitting || window == null) return;
+    final visible = window.isVisible && !window.isMinimized;
+    ref.read(trosProvider.notifier).setUiVisible(visible);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.detached) _syncWindowVisibility();
+  }
+
   void _showMainWindow() {
     final w = _window ?? WindowManager.instance.getCurrent();
-    ref.read(trosProvider.notifier).setUiVisible(true);
     if (w == null) {
       restoreMainDesktopWindow();
       return;
@@ -135,20 +161,29 @@ class _TrosAppState extends ConsumerState<TrosApp> {
       w.show();
       w.focus();
     } catch (_) {}
+    _syncWindowVisibility();
   }
 
   void _hideToTray() {
     try {
-      ref.read(trosProvider.notifier).setUiVisible(false);
       (_window ?? WindowManager.instance.getCurrent())?.hide();
     } catch (_) {}
+    _syncWindowVisibility();
   }
 
   void _onWindowEvent(WindowEvent event) {
+    if (!mounted || _quitting) return;
+    if (event is WindowFocusedEvent ||
+        event is WindowRestoredEvent ||
+        event is WindowMaximizedEvent ||
+        event is WindowMinimizedEvent) {
+      _syncWindowVisibility();
+      return;
+    }
     if (event is! WindowCloseRequestedEvent) return;
-    if (_quitting) return;
 
     event.request.cancel();
+    if (_installing) return;
 
     final closeAction = ref.read(trosProvider).settings.windowCloseAction;
     if (closeAction == WindowCloseAction.hide &&
@@ -268,7 +303,7 @@ class _TrosAppState extends ConsumerState<TrosApp> {
   }
 
   Future<void> _gracefulQuit() async {
-    if (_quitting) return;
+    if (_quitting || _installing) return;
     _quitting = true;
     try {
       await ref
@@ -276,6 +311,11 @@ class _TrosAppState extends ConsumerState<TrosApp> {
           .prepareForAppExit()
           .timeout(const Duration(seconds: 5));
     } catch (_) {}
+    _finishExit();
+  }
+
+  void _finishExit() {
+    _quitting = true;
     _tray?.dispose();
     _tray = null;
     if (_windowListenerId != null && _window != null) {
@@ -289,6 +329,7 @@ class _TrosAppState extends ConsumerState<TrosApp> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     if (_windowListenerId != null && _window != null) {
       try {
         _window!.removeListener(_windowListenerId!);
@@ -300,6 +341,13 @@ class _TrosAppState extends ConsumerState<TrosApp> {
 
   @override
   Widget build(BuildContext context) {
+    final installing = Platform.isWindows &&
+        ref.watch(appUpdatesProvider.select((s) => s.installing));
+    if (Platform.isWindows) {
+      ref.listen(appUpdatesProvider.select((s) => s.phase), (_, phase) {
+        if (phase == UpdatePhase.exiting) _finishExit();
+      });
+    }
     // Only update native tray icon/menu when connection phase, active core, or
     // Kill Switch Hold-to-Stop lock changes (NOT every second on traffic telemetry).
     ref.listen(
@@ -346,7 +394,10 @@ class _TrosAppState extends ConsumerState<TrosApp> {
       builder: (context, child) => TrosL10nScope(
         language: language,
         reduceAnimations: reduceAnimations,
-        child: child ?? const SizedBox.shrink(),
+        child: AbsorbPointer(
+          absorbing: installing,
+          child: ExcludeFocus(excluding: installing, child: child ?? const SizedBox.shrink()),
+        ),
       ),
       home: const TrosShell(),
     );

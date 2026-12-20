@@ -4,9 +4,12 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../app/app_updates.dart';
 import '../../../app/l10n.dart';
 import '../../../app/providers.dart';
+import '../../../data/services/app_update_service.dart';
 import '../../../data/services/diagnostic_report_sanitizer.dart';
+import '../../../engine/platform/windows/windows_app_update.dart';
 import '../../theme/tros_theme.dart';
 import '../../widgets/mono_components.dart';
 
@@ -166,18 +169,21 @@ $recentLogs
 
                 const SizedBox(height: 8),
 
-                _AboutActionRow(
-                  title: str.checkInstalledCores,
-                  subtitle: str.coresFoundSubtitle(
-                    installedCount,
-                    coreBinaries.length,
+                if (Platform.isWindows)
+                  const _AppUpdateRow()
+                else
+                  _AboutActionRow(
+                    title: str.checkInstalledCores,
+                    subtitle: str.coresFoundSubtitle(
+                      installedCount,
+                      coreBinaries.length,
+                    ),
+                    trailingIcon: Icons.sync_rounded,
+                    onTap: () async {
+                      await ctrl.refreshCoreBinaries();
+                      _showStatus(str.coresRefreshedMsg);
+                    },
                   ),
-                  trailingIcon: Icons.sync_rounded,
-                  onTap: () async {
-                    await ctrl.refreshCoreBinaries();
-                    _showStatus(str.coresRefreshedMsg);
-                  },
-                ),
                 _AboutActionRow(
                   title: str.updateRuleSetsRow,
                   subtitle: str.updateRuleSetsSub,
@@ -234,6 +240,168 @@ $recentLogs
         ],
       ),
     );
+  }
+}
+
+enum _Choice { check, download, install, openPage }
+
+class _AppUpdateRow extends ConsumerWidget {
+  const _AppUpdateRow();
+
+  String _message(UpdateIssue issue, bool en) => switch (issue) {
+    UpdateIssue.network => en
+        ? 'Cannot reach GitHub. Check your connection and try again.'
+        : 'Нет связи с GitHub. Проверьте подключение и повторите попытку.',
+    UpdateIssue.rateLimit => en
+        ? 'GitHub request limit reached. Try again later.'
+        : 'Достигнут лимит запросов GitHub. Повторите попытку позже.',
+    UpdateIssue.invalidRelease => en
+        ? 'Cannot read the release information.'
+        : 'Не удалось прочитать данные о выпуске.',
+    UpdateIssue.missingKey => en
+        ? 'This build has no update verification key. Use GitHub Releases.'
+        : 'В этой сборке нет ключа проверки. Обновитесь через GitHub Releases.',
+    UpdateIssue.integrity => en
+        ? 'Version, checksum or signature mismatch. Installation blocked.'
+        : 'Не совпадает версия, хеш или подпись. Установка заблокирована.',
+    UpdateIssue.storage => en
+        ? 'Cannot save the installer. Check free disk space.'
+        : 'Не удалось сохранить установщик. Проверьте место на диске.',
+    UpdateIssue.busy => en
+        ? 'Wait for the current operation to finish and try again.'
+        : 'Дождитесь завершения текущей операции и повторите попытку.',
+    UpdateIssue.holdToStop => en
+        ? 'Hold the disconnect button on Home first. The update is ready.'
+        : 'Сначала отключитесь удержанием кнопки на главной. Обновление готово.',
+    UpdateIssue.elevated => en
+        ? 'Restart tros without administrator privileges to install.'
+        : 'Для установки запустите tros без прав администратора.',
+    UpdateIssue.cancelled => en
+        ? 'Setup did not start. You can try again.'
+        : 'Установка не началась. Можно повторить попытку.',
+    UpdateIssue.installFailed => en
+        ? 'Installation failed. Check the service and try again.'
+        : 'Установка не удалась. Проверьте службу и повторите попытку.',
+    UpdateIssue.shutdownFailed => en
+        ? 'Cannot confirm shutdown. Check the connection and Kill Switch.'
+        : 'Не удалось подтвердить остановку. Проверьте подключение и Kill Switch.',
+  };
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final en = TrosStrings.of(context).isEn;
+    final s = ref.watch(appUpdatesProvider);
+    final offer = s.offer;
+    final ready = s.phase == UpdatePhase.ready;
+    final title = offer == null
+        ? (en ? 'Check for updates' : 'Проверить обновления')
+        : 'tros ${offer.tag}';
+    final subtitle = s.issue != null ? _message(s.issue!, en) : switch (s.phase) {
+      UpdatePhase.checking => en ? 'Checking GitHub…' : 'Проверяем GitHub…',
+      UpdatePhase.downloading => s.percent == 100
+          ? (en ? 'Verifying installer…' : 'Проверяем установщик…')
+          : (en ? 'Downloading · ${s.percent}%' : 'Скачиваем · ${s.percent}%'),
+      UpdatePhase.installing || UpdatePhase.exiting => en
+          ? 'Waiting for Windows Setup…' : 'Ожидаем установщик Windows…',
+      UpdatePhase.ready => en
+          ? 'Verified. Install and restart' : 'Подпись проверена. Установить и перезапустить',
+      UpdatePhase.idle when offer != null =>
+          en ? 'Update available' : 'Доступно обновление',
+      UpdatePhase.idle when s.checked =>
+          en ? 'You’re up to date' : 'У вас последняя версия',
+      UpdatePhase.idle => 'GitHub Releases · Windows x64',
+    };
+    return _AboutActionRow(
+      title: title,
+      subtitle: subtitle,
+      loading: s.busy,
+      trailingIcon: offer == null ? Icons.sync_rounded : Icons.download_rounded,
+      onTap: () async {
+        final updates = ref.read(appUpdatesProvider.notifier);
+        if (offer == null) await updates.check();
+        if (!context.mounted) return;
+        final next = ref.read(appUpdatesProvider);
+        if (next.offer == null || (offer == null && next.issue != null)) return;
+        await _showOffer(context, ref, next.offer!, ready: ready);
+      },
+    );
+  }
+
+  Future<void> _showOffer(BuildContext context, WidgetRef ref, UpdateOffer offer,
+      {required bool ready}) async {
+    final en = TrosStrings.of(context).isEn;
+    final portable = !WindowsAppUpdate.installed;
+    final app = ref.read(trosProvider);
+    final hold = app.runtime.phase.isActive &&
+        app.settings.killSwitch && app.settings.killSwitchHoldToStop;
+    final size = (offer.size / (1024 * 1024)).toStringAsFixed(1);
+    final String body;
+    if (portable) {
+      body = en
+          ? 'Portable copy. Download the ZIP from GitHub, quit tros and extract it to a new folder.'
+          : 'Портативная копия. Скачайте ZIP с GitHub, завершите работу tros и распакуйте архив в новую папку.';
+    } else if (ready && hold) {
+      body = _message(UpdateIssue.holdToStop, en);
+    } else if (ready) {
+      body = en
+          ? 'After Windows approval, tros will close the tunnel and pause Kill Switch. Traffic may go directly until protection resumes. After restarting, tros will try to restore your previous session.'
+          : 'После подтверждения в Windows tros закроет туннель и приостановит Kill Switch. До восстановления защиты трафик может идти напрямую. После перезапуска tros попытается восстановить сеанс.';
+    } else {
+      body = en
+          ? 'Download the Windows x64 installer ($size MiB)? We’ll verify its signature and ask before restarting.'
+          : 'Скачать установщик для Windows x64 ($size МиБ)? Проверим подпись и запросим подтверждение перед перезапуском.';
+    }
+    final choice = await showDialog<_Choice>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('tros ${offer.tag}'),
+        content: SizedBox(
+          width: 410,
+          child: SingleChildScrollView(
+            child: Text(body, style: TextStyle(color: ctx.mono.fgMuted, height: 1.45)),
+          ),
+        ),
+        actions: [
+          MonoButton(
+            compact: true,
+            label: en ? 'Check again' : 'Проверить ещё раз',
+            onPressed: () => Navigator.pop(ctx, _Choice.check),
+          ),
+          MonoButton(
+            compact: true,
+            label: en ? 'Later' : 'Позже',
+            onPressed: () => Navigator.pop(ctx),
+          ),
+          if (portable || !ready || !hold)
+            MonoButton(
+              primary: true,
+              compact: true,
+              label: portable ? (en ? 'Open GitHub' : 'Открыть GitHub')
+                  : ready ? (en ? 'Install and restart' : 'Установить и перезапустить')
+                  : (en ? 'Update' : 'Обновить'),
+              onPressed: () => Navigator.pop(ctx, portable ? _Choice.openPage
+                  : ready ? _Choice.install : _Choice.download),
+            ),
+        ],
+      ),
+    );
+    if (!context.mounted || choice == null) return;
+    final updates = ref.read(appUpdatesProvider.notifier);
+    switch (choice) {
+      case _Choice.check:
+        await updates.check();
+      case _Choice.openPage:
+        await updates.openRelease(offer);
+      case _Choice.download:
+        await updates.accept(offer);
+        if (!context.mounted) return;
+        final current = ref.read(appUpdatesProvider);
+        if (current.phase == UpdatePhase.ready && current.offer == offer) {
+          await _showOffer(context, ref, offer, ready: true);
+        }
+      case _Choice.install:
+        await updates.install(offer);
+    }
   }
 }
 

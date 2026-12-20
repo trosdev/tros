@@ -94,6 +94,7 @@ class WindowsRegistryFfi {
 
   // Win32 HKEY_CURRENT_USER = (HKEY)(ULONG_PTR)((LONG)0x80000001) = -2147483647.
   static const int hkeyCurrentUser = -2147483647;
+  static const int _hkeyLocalMachine = -2147483646;
 
   static const int _errorSuccess = 0;
   static const int _keyQueryValue = 0x0001;
@@ -209,7 +210,11 @@ class WindowsRegistryFfi {
     }
   }
 
-  static String? readString(String subKey, String valueName) {
+  static String? readString(
+    String subKey,
+    String valueName, {
+    bool machine = false,
+  }) {
     if (!Platform.isWindows) return null;
     _ensureLoaded();
     final subKeyPtr = subKey.toNativeUtf16();
@@ -219,7 +224,7 @@ class WindowsRegistryFfi {
     final dataLen = calloc<Uint32>();
     try {
       final openRes = _regOpenKeyExW!(
-        hkeyCurrentUser,
+        machine ? _hkeyLocalMachine : hkeyCurrentUser,
         subKeyPtr,
         0,
         _keyQueryValue,

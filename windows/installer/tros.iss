@@ -3,11 +3,11 @@
 ; Save this file as UTF-8.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0-beta"
+  #define MyAppVersion "0.2.0-beta"
 #endif
 
 #ifndef MyFileVersion
-  #define MyFileVersion "0.1.0.1"
+  #define MyFileVersion "0.2.0.2"
 #endif
 
 #define MyAppName "tros"
@@ -69,7 +69,9 @@ Compression=lzma2
 SolidCompression=yes
 
 ; Updates and application management
-CloseApplications=yes
+; Never let Restart Manager force-close a client with active tunnel state.
+SetupMutex=Global\TrosSetupRunning
+CloseApplications=no
 RestartApplications=no
 AllowCancelDuringInstall=yes
 
@@ -94,6 +96,9 @@ Source: "{#MyReleaseDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdi
 ; Original application icon.
 Source: "{#MyAppIcon}"; DestDir: "{app}"; DestName: "app_icon.ico"; Flags: ignoreversion
 
+; Update only an existing, registered and protected service installation.
+Source: "{#MyReleaseDir}\cores\tros-service.exe"; DestDir: "{commonappdata}\tros\service"; Flags: ignoreversion uninsneveruninstall; Check: UpdateRegisteredService
+
 [Icons]
 ; Start menu
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\app_icon.ico"
@@ -103,4 +108,245 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDi
 
 [Run]
 ; Launch the client under the original user's account.
-Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: not IsAppUpdate
+Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Parameters: "{code:ResumeParameters}"; Flags: nowait runasoriginaluser; Check: IsAppUpdate; BeforeInstall: PrepareToLaunch
+
+[CustomMessages]
+english.TrosClose=Quit tros from the system tray and try again.
+russian.TrosClose=Завершите работу tros через значок в трее и повторите попытку.
+english.TrosServiceStop=Could not safely stop the tros service. Installation was cancelled.
+russian.TrosServiceStop=Не удалось безопасно остановить службу tros. Установка отменена.
+english.TrosServiceStart=Could not restart TrosVpnService. Start it in Windows Services before reconnecting.
+russian.TrosServiceStart=Не удалось запустить TrosVpnService. Запустите её в «Службах» Windows перед подключением.
+
+[Code]
+const
+  ClientMutex = 'Local\TrosVpnClientSingleInstanceMutex';
+  UninstallKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{D431B570-98EB-4C55-AC8E-6D72708C5309}_is1';
+  ServiceKey = 'SYSTEM\CurrentControlSet\Services\TrosVpnService';
+  ServiceStopped = 1;
+  ServiceRunning = 4;
+
+type
+  TServiceState = record
+    Kind: LongWord;
+    State: LongWord;
+    Accepted: LongWord;
+    ErrorCode: LongWord;
+    SpecificError: LongWord;
+    Checkpoint: LongWord;
+    WaitHint: LongWord;
+  end;
+
+var
+  ClientExited, InstallComplete, RestartService: Boolean;
+  ServiceHandle, ClientGuard: THandle;
+
+function AcquireClientMutex(Attributes: THandle; Owner: LongWord; Name: String): THandle;
+  external 'CreateMutexW@kernel32.dll stdcall';
+function OpenUpdateEvent(Access, Inherit: LongWord; Name: String): THandle;
+  external 'OpenEventW@kernel32.dll stdcall';
+function SignalEvent(Handle: THandle): Integer;
+  external 'SetEvent@kernel32.dll stdcall';
+function WaitForEvent(Handle: THandle; Milliseconds: LongWord): LongWord;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseUpdateHandle(Handle: THandle): Integer;
+  external 'CloseHandle@kernel32.dll stdcall';
+function OpenManager(Machine, Database: THandle; Access: LongWord): THandle;
+  external 'OpenSCManagerW@advapi32.dll stdcall';
+function OpenTrosService(Manager: THandle; Name: String; Access: LongWord): THandle;
+  external 'OpenServiceW@advapi32.dll stdcall';
+function QueryState(Handle: THandle; var Info: TServiceState): Integer;
+  external 'QueryServiceStatus@advapi32.dll stdcall';
+function SendControl(Handle: THandle; Code: LongWord; var Info: TServiceState): Integer;
+  external 'ControlService@advapi32.dll stdcall';
+function StartTrosService(Handle: THandle; Count: LongWord; Args: THandle): Integer;
+  external 'StartServiceW@advapi32.dll stdcall';
+function CloseService(Handle: THandle): Integer;
+  external 'CloseServiceHandle@advapi32.dll stdcall';
+
+function IsAppUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:TROSUPDATE|}') <> '';
+end;
+
+function ResumeParameters(Param: String): String;
+begin
+  Result := '--after-update';
+  if (not RestartService) and (ExpandConstant('{param:TROSRESUME|}') = '1') then
+    Result := Result + ' --resume-session';
+end;
+
+function UpdateRegisteredService: Boolean;
+var
+  Image, Target: String;
+begin
+  Target := ExpandConstant('{commonappdata}\tros\service\tros-service.exe');
+  Result := RegQueryStringValue(HKLM64, ServiceKey, 'ImagePath', Image) and
+    ((CompareText(Image, Target) = 0) or (CompareText(Image, '"' + Target + '"') = 0)) and
+    FileExists(Target);
+end;
+
+function WaitForService(Desired: LongWord): Boolean;
+var
+  I: Integer;
+  Info: TServiceState;
+begin
+  Result := False;
+  for I := 1 to 100 do begin
+    if QueryState(ServiceHandle, Info) = 0 then Exit;
+    if Info.State = Desired then begin
+      Result := True;
+      Exit;
+    end;
+    Sleep(150);
+  end;
+end;
+
+function StopForInstall: Boolean;
+var
+  Manager: THandle;
+  Info: TServiceState;
+begin
+  Result := False;
+  if ServiceHandle = 0 then begin
+    Manager := OpenManager(0, 0, 1);
+    if Manager = 0 then Exit;
+    try
+      { SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP }
+      ServiceHandle := OpenTrosService(Manager, 'TrosVpnService', $34);
+      if ServiceHandle = 0 then begin
+        Result := DLLGetLastError = 1060; { service not installed }
+        Exit;
+      end;
+    finally
+      CloseService(Manager);
+    end;
+  end;
+  if QueryState(ServiceHandle, Info) = 0 then Exit;
+  if Info.State = ServiceStopped then begin
+    Result := True;
+    Exit;
+  end;
+  if Info.State <> ServiceRunning then Exit;
+  if SendControl(ServiceHandle, 1, Info) = 0 then Exit;
+  RestartService := True;
+  Result := WaitForService(ServiceStopped);
+end;
+
+procedure RestoreService;
+var
+  Info: TServiceState;
+begin
+  if not RestartService then Exit;
+  if QueryState(ServiceHandle, Info) = 0 then Exit;
+  if Info.State = 3 then WaitForService(ServiceStopped);
+  if QueryState(ServiceHandle, Info) = 0 then Exit;
+  if Info.State = ServiceStopped then StartTrosService(ServiceHandle, 0, 0);
+  RestartService := not WaitForService(ServiceRunning);
+end;
+
+function RequestClientExit: Boolean;
+var
+  Token, Prefix, Location, Version: String;
+  Ready, Stopped: THandle;
+  I: Integer;
+begin
+  Result := False;
+  Token := ExpandConstant('{param:TROSUPDATE|}');
+  if (Length(Token) <> 36) or (not CheckForMutexes(ClientMutex)) then Exit;
+  if not RegQueryStringValue(HKLM64, UninstallKey, 'InstallLocation', Location) then Exit;
+  if CompareText(AddBackslash(Location), AddBackslash(ExpandConstant('{app}'))) <> 0 then Exit;
+  if not RegQueryStringValue(HKLM64, UninstallKey, 'DisplayVersion', Version) then Exit;
+  if Version <> ExpandConstant('{param:TROSFROM|}') then Exit;
+  Prefix := 'Local\TrosUpdate-' + Token;
+  Ready := OpenUpdateEvent($100002, 0, Prefix + '-ready');
+  if Ready = 0 then Exit;
+  try
+    Stopped := OpenUpdateEvent($100000, 0, Prefix + '-stopped');
+    if Stopped = 0 then Exit;
+    try
+      if SignalEvent(Ready) = 0 then Exit;
+      for I := 1 to 300 do begin
+        if WaitForEvent(Stopped, 200) = 0 then Break;
+        if WaitForEvent(Ready, 0) <> 0 then Exit;
+      end;
+      if WaitForEvent(Stopped, 0) <> 0 then Exit;
+    finally
+      CloseUpdateHandle(Stopped);
+    end;
+  finally
+    CloseUpdateHandle(Ready);
+  end;
+  for I := 1 to 100 do begin
+    if not CheckForMutexes(ClientMutex) then begin
+      Result := True;
+      Exit;
+    end;
+    Sleep(100);
+  end;
+end;
+
+procedure UnlockClient;
+begin
+  if ClientGuard <> 0 then begin
+    CloseUpdateHandle(ClientGuard);
+    ClientGuard := 0;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := CustomMessage('TrosClose');
+  if IsAppUpdate and (not ClientExited) then begin
+    ClientExited := RequestClientExit;
+    if not ClientExited then Exit;
+  end;
+  { Reserve the client's single-instance mutex while replacing its files.
+    A shortcut must not start another copy midway through installation. }
+  if ClientGuard = 0 then begin
+    ClientGuard := AcquireClientMutex(0, 0, ClientMutex);
+    if ClientGuard = 0 then Exit;
+    if DLLGetLastError = 183 then begin
+      UnlockClient;
+      Exit;
+    end;
+  end;
+  if not StopForInstall then begin
+    RestoreService;
+    UnlockClient;
+    Result := CustomMessage('TrosServiceStop');
+    Exit;
+  end;
+  Result := '';
+end;
+
+procedure PrepareToLaunch;
+begin
+  { A non-postinstall [Run] entry runs BEFORE ssPostInstall. }
+  RestoreService;
+  UnlockClient;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then begin
+    InstallComplete := True;
+    PrepareToLaunch;
+  end;
+end;
+
+procedure DeinitializeSetup;
+var
+  Code: Integer;
+begin
+  { Also called after a failed installation or rollback. }
+  PrepareToLaunch;
+  if ServiceHandle <> 0 then CloseService(ServiceHandle);
+  if RestartService then MsgBox(CustomMessage('TrosServiceStart'), mbError, MB_OK);
+  if ClientExited and (not InstallComplete) and (not CheckForMutexes(ClientMutex)) then
+    if FileExists(ExpandConstant('{app}\{#MyAppExeName}')) then
+      ExecAsOriginalUser(ExpandConstant('{app}\{#MyAppExeName}'),
+        ResumeParameters('') + ' --update-failed', ExpandConstant('{app}'),
+        SW_SHOWNORMAL, ewNoWait, Code);
+end;

@@ -236,6 +236,7 @@ class AppSettings {
     this.localCrashReports = false,
     this.verboseCoreLogs = false,
     this.reduceAnimations = false,
+    this.autoCheckUpdates = true,
     this.windowCloseAction = WindowCloseAction.hide,
     this.startMinimized = false,
     this.memoryLimitEnabled = false,
@@ -330,6 +331,7 @@ class AppSettings {
   final bool localCrashReports;
   final bool verboseCoreLogs;
   final bool reduceAnimations;
+  final bool autoCheckUpdates;
   final WindowCloseAction windowCloseAction;
   final bool startMinimized;
   final bool memoryLimitEnabled;
@@ -552,6 +554,7 @@ class AppSettings {
     bool? localCrashReports,
     bool? verboseCoreLogs,
     bool? reduceAnimations,
+    bool? autoCheckUpdates,
     WindowCloseAction? windowCloseAction,
     bool? minimizeToTray,
     bool? startMinimized,
@@ -651,6 +654,7 @@ class AppSettings {
       localCrashReports: localCrashReports ?? this.localCrashReports,
       verboseCoreLogs: verboseCoreLogs ?? this.verboseCoreLogs,
       reduceAnimations: reduceAnimations ?? this.reduceAnimations,
+      autoCheckUpdates: autoCheckUpdates ?? this.autoCheckUpdates,
       windowCloseAction: resolvedCloseAction,
       startMinimized: startMinimized ?? this.startMinimized,
       memoryLimitEnabled: memoryLimitEnabled ?? this.memoryLimitEnabled,
@@ -744,6 +748,7 @@ class AppSettings {
         'localCrashReports': localCrashReports,
         'verboseCoreLogs': verboseCoreLogs,
         'reduceAnimations': reduceAnimations,
+        'autoCheckUpdates': autoCheckUpdates,
         'windowCloseAction': windowCloseAction.id,
         'minimizeToTray': minimizeToTray,
         'startMinimized': startMinimized,
@@ -846,6 +851,7 @@ class AppSettings {
       localCrashReports: json['localCrashReports'] as bool? ?? false,
       verboseCoreLogs: json['verboseCoreLogs'] as bool? ?? false,
       reduceAnimations: json['reduceAnimations'] as bool? ?? false,
+      autoCheckUpdates: json['autoCheckUpdates'] as bool? ?? true,
       windowCloseAction: closeAction,
       startMinimized: json['startMinimized'] as bool? ?? false,
       memoryLimitEnabled: json['memoryLimitEnabled'] as bool? ?? false,

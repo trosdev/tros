@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../../app/app_updates.dart';
 import '../../app/l10n.dart';
 import '../../app/providers.dart';
 import '../features/about/about_screen.dart';
@@ -99,6 +100,8 @@ class _TrosShellState extends ConsumerState<TrosShell> {
   Widget build(BuildContext context) {
     final p = context.mono;
     final str = TrosStrings.of(context);
+    final updateAvailable = Platform.isWindows &&
+        ref.watch(appUpdatesProvider.select((s) => s.showBadge));
     final desktop = Platform.isWindows || Platform.isLinux || Platform.isMacOS;
     final labels = [
       str.navHome,
@@ -161,11 +164,29 @@ class _TrosShellState extends ConsumerState<TrosShell> {
                 ),
               ),
             );
-            return compact
-                ? Expanded(
-                    child: Tooltip(message: labels[i], child: item),
+            final tab = i == labels.length - 1 && updateAvailable
+                ? Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      item,
+                      Positioned(
+                        right: compact ? null : 1,
+                        top: compact ? 9 : 6,
+                        child: IgnorePointer(
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(color: p.accent, shape: BoxShape.circle),
+                            child: const SizedBox.square(dimension: 6),
+                          ),
+                        ),
+                      ),
+                    ],
                   )
                 : item;
+            return compact
+                ? Expanded(
+                    child: Tooltip(message: labels[i], child: tab),
+                  )
+                : tab;
           }),
         );
         return Scaffold(

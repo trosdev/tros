@@ -61,3 +61,6 @@ native/cores/xray
 /assets/brand/tension.webp
 /assets/fonts/*.woff2
 
+# Local release signing key
+*.pk8.b64
+

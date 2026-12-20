@@ -1,7 +1,7 @@
 <h1 align="center"><img src="assets/brand/mark.svg" width="32" height="32" alt=""> tros</h1>
 
 <p align="center">
-  <strong>Windows x64</strong> · <code>v0.1.0-beta</code> · <a href="https://tros.run/">tros.run</a> · <a href="LICENSE">MIT</a>
+  <strong>Windows x64</strong> · <code>v0.2.0-beta</code> · <a href="https://tros.run/">tros.run</a> · <a href="LICENSE">MIT</a>
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
 Например, браузер может работать через туннель, а Проводник — обращаться к сетевому диску напрямую.
 
 > [!IMPORTANT]
-> **v0.1.0-beta — ранняя бета-версия.** Сейчас мы проводим аудит безопасности кода.
+> **v0.2.0-beta — ранняя бета-версия.** Сейчас мы проводим аудит безопасности кода.
 > Для знакомства с клиентом рекомендуем использовать тестовый профиль. Перед публикацией логов удалите из них ключи и ссылки на подписки.
 
 ### Первый запуск
@@ -24,6 +24,24 @@
 2. Установите нужное ядро. Исполняемые файлы сторонних ядер в репозиторий не входят. Для AmneziaWG используйте его установщик для Windows.
 3. На вкладке **Профили** импортируйте конфигурацию своего сервера или добавьте ссылку на подписку.
 4. На вкладке **Главная** выберите сервер и нажмите **Подключить**.
+
+### Обновления
+
+В разделе **О программе → Проверить обновления** можно найти новый выпуск. По умолчанию клиент проверяет GitHub Releases примерно раз в 12 часов. Фоновую проверку можно отключить в **Настройки → Общие**. Профили, ключи и адреса серверов в запрос не входят.
+
+Нажмите **Обновить**, чтобы скачать установщик. Клиент проверит версию, SHA-256 и подпись Ed25519. Установка требует отдельного подтверждения. Пока служба перезапускается, Kill Switch приостановлен и трафик может идти напрямую. Для портативной копии откройте страницу выпуска, скачайте ZIP и распакуйте в новую папку после выхода из tros.
+
+<details>
+<summary><strong>Подпись релизов в GitHub Actions</strong></summary>
+
+Один раз запустите `node .\tool\generate_update_key.cjs` на доверенном компьютере с Node.js 22 или новее. В настройках репозитория откройте **Settings → Secrets and variables → Actions**.
+
+- В **Variables** создайте `TROS_UPDATE_PUBLIC_KEY` со значением после знака `=` в выводе команды. Включите завершающие символы `=` самого ключа.
+- В **Secrets** создайте `TROS_UPDATE_PRIVATE_KEY` из содержимого `$HOME\tros-update-private.pk8.b64`. Сохраните резервную копию в защищённом офлайн-хранилище. Не добавляйте ключ в Git.
+
+Используйте ту же пару при следующих выпусках. [Сценарий выпуска](.github/workflows/release.yml) встраивает открытый ключ в клиент и подписывает тег, имя EXE и SHA-256 установщика. Самостоятельная сборка без открытого ключа не запустит загруженный установщик.
+
+</details>
 
 ### Как устроен клиент
 
@@ -114,7 +132,7 @@ go -C native/windows_service test ./...
 For example, you can route your browser through a tunnel while File Explorer connects directly to a network drive.
 
 > [!IMPORTANT]
-> **v0.1.0-beta is an early beta.** We're currently auditing the code for security issues.
+> **v0.2.0-beta is an early beta.** We're currently auditing the code for security issues.
 > We recommend using a test profile while you explore the client. Remove keys and subscription links before sharing logs.
 
 ### First launch
@@ -123,6 +141,24 @@ For example, you can route your browser through a tunnel while File Explorer con
 2. Install the core you need. The repository excludes third-party core binaries. For AmneziaWG, use its Windows installer.
 3. In **Profiles**, import your server configuration or add a subscription link.
 4. On the **Home** tab, select a server and click **Connect**.
+
+### Updates
+
+Use **About → Check for updates** to check manually. By default, tros checks GitHub Releases about every 12 hours. Turn this off in **Settings → General**. The request excludes profiles, keys and server addresses.
+
+Click **Update** to download the installer. The client verifies the version, SHA-256 and Ed25519 signature, then asks before installing. Traffic may go directly while the service restarts and Kill Switch is paused. For a portable copy, open the release page, download the ZIP, quit tros and extract to a new folder.
+
+<details>
+<summary><strong>Release signing in GitHub Actions</strong></summary>
+
+Run `node .\tool\generate_update_key.cjs` once on a trusted machine with Node.js 22 or later. Open **Settings → Secrets and variables → Actions** in the repository.
+
+- Under **Variables**, set `TROS_UPDATE_PUBLIC_KEY` to the printed value after the first `=`, including any trailing Base64 padding.
+- Under **Secrets**, set `TROS_UPDATE_PRIVATE_KEY` to the contents of `$HOME\tros-update-private.pk8.b64`. Keep a protected offline backup and never commit this file.
+
+Reuse this pair across releases. The [release workflow](.github/workflows/release.yml) embeds the public key in the client and signs the tag, installer filename and SHA-256. A custom build without the public key cannot launch a downloaded installer through the updater.
+
+</details>
 
 ### How it works
 

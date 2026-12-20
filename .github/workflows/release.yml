@@ -1,23 +1,27 @@
 name: Release tros for Windows x64
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: "Версия релиза (например, v0.1.0-beta)"
+        description: "Версия релиза (например, v0.2.0-beta)"
         required: true
-        default: "v0.1.0-beta"
+        default: "v0.2.0-beta"
         type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.tag }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
-  TAG: ${{ inputs.tag }}
+  TAG: ${{ inputs.tag || github.ref_name }}
+  TROS_UPDATE_PUBLIC_KEY: ${{ vars.TROS_UPDATE_PUBLIC_KEY }}
   FLUTTER_VERSION: "3.50.3"
   GO_VERSION: "1.26.4"
   RELEASE_DIR: build/windows/x64/runner/Release
@@ -25,6 +29,7 @@ env:
 jobs:
   build:
     name: Build Windows x64
+    if: github.event_name != 'push' || github.event.deleted == false
     runs-on: windows-2022
     timeout-minutes: 60
 
@@ -47,6 +52,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
 
+          if (-not $env:TROS_UPDATE_PUBLIC_KEY -or
+              [Convert]::FromBase64String($env:TROS_UPDATE_PUBLIC_KEY).Length -ne 32) {
+            throw 'Set TROS_UPDATE_PUBLIC_KEY to the raw Ed25519 public key in Base64 (Actions variable).'
+          }
           $manifest = Get-Content -LiteralPath 'pubspec.yaml' -Raw
 
           $pattern = '(?m)^version:[ \t]*(?<version>(?<numeric>[0-9]+\.[0-9]+\.[0-9]+)(?:-[0-9A-Za-z.-]+)?)(?:\+(?<build>[0-9]+))?[ \t]*\r?$'
@@ -77,7 +86,8 @@ jobs:
           if ($existingTag) {
             $tagCommit = git rev-list -n 1 "refs/tags/$env:TAG"
 
-            if ($tagCommit -ne $env:GITHUB_SHA) {
+            $headCommit = git rev-parse HEAD
+            if (-not $tagCommit -or $tagCommit -ne $headCommit) {
               throw "This tag already points to a different commit"
             }
           }
@@ -180,8 +190,14 @@ jobs:
       - name: Install Flutter dependencies
         run: flutter pub get --enforce-lockfile
 
+      - name: Check release selection, signature binding and downgrade protection
+        run: flutter test --no-pub test/app_update_test.dart
+
       - name: Build Flutter application
-        run: flutter build windows --release --no-pub
+        run: >-
+          flutter build windows --release --no-pub
+          "--dart-define=TROS_UPDATE_PUBLIC_KEY=$env:TROS_UPDATE_PUBLIC_KEY"
+          "--dart-define=TROS_UPDATE_VERSION=$env:APP_VERSION"
 
       - name: Verify release bundle
         run: |
@@ -297,6 +313,9 @@ jobs:
 
           if ($file.Length -eq 0) {
             throw "Installer is empty"
+          }
+          if ($file.Length -gt 256MB) {
+            throw "Installer exceeds the updater's 256 MiB limit"
           }
 
           $size = [math]::Round($file.Length / 1MB, 2)
@@ -415,6 +434,48 @@ jobs:
           echo "All release artifacts verified"
           ls -lh
 
+      # Only this step receives the private key. No checkout or npm dependencies.
+      - name: Sign the installer identity and verify the Ed25519 signature
+        working-directory: dist
+        shell: bash
+        env:
+          TROS_UPDATE_PRIVATE_KEY: ${{ secrets.TROS_UPDATE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const crypto = require('node:crypto');
+          const fs = require('node:fs');
+          const secret = process.env.TROS_UPDATE_PRIVATE_KEY?.trim();
+          if (!secret) throw new Error('Missing Actions secret TROS_UPDATE_PRIVATE_KEY');
+          const key = crypto.createPrivateKey({
+            key: Buffer.from(secret, 'base64'), format: 'der', type: 'pkcs8',
+          });
+          if (key.asymmetricKeyType !== 'ed25519') throw new Error('Expected Ed25519');
+          const pub = crypto.createPublicKey(key);
+          const raw = Buffer.from(pub.export({ format: 'jwk' }).x, 'base64url');
+          if (raw.toString('base64') !== process.env.TROS_UPDATE_PUBLIC_KEY) {
+            throw new Error('Signing key does not match the key embedded in the client');
+          }
+          const tag = process.env.TAG;
+          const file = 'tros-' + tag + '-windows-x64-setup.exe';
+          const hash = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+          if (fs.readFileSync(file + '.sha256', 'utf8') !== hash + '  ' + file + '\n') {
+            throw new Error('Checksum does not match the installer');
+          }
+          function message(version, name, digest) {
+            return Buffer.from(['tros-update-v1', version, name, digest, ''].join('\n'), 'utf8');
+          }
+          const signature = crypto.sign(null, message(tag, file, hash), key);
+          const valid = (...args) => crypto.verify(null, message(...args), pub, signature);
+          const changedHash = (hash[0] === '0' ? '1' : '0') + hash.slice(1);
+          if (signature.length !== 64 || !valid(tag, file, hash) ||
+              valid(tag + '-old', file, hash) || valid(tag, file + '.zip', hash) ||
+              valid(tag, file, changedHash)) {
+            throw new Error('Ed25519 verification failed');
+          }
+          fs.writeFileSync(file + '.sig', signature, { flag: 'wx' });
+          NODE
+
       - name: Publish GitHub Release
         working-directory: dist
         shell: bash
@@ -425,6 +486,12 @@ jobs:
 
           name="tros-${TAG}-windows-x64"
           flags=()
+
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            flags+=(--verify-tag)
+          else
+            flags+=(--target "$GITHUB_SHA")
+          fi
 
           if [[ "$TAG" == *-* ]]; then
             flags+=(--prerelease)
@@ -445,6 +512,7 @@ jobs:
           | `*-setup.exe` | Windows installer with desktop and Start menu shortcuts. Recommended for most users. |
           | `*.zip` | Portable version. Extract the entire archive and run `tros.exe`. |
           | `*.sha256` | SHA-256 checksums for verifying downloaded files. |
+          | `*-setup.exe.sig` | Ed25519 signature checked by the tros updater. |
 
           ### Getting started
 
@@ -473,6 +541,7 @@ jobs:
           | `*-setup.exe` | Установщик Windows с ярлыками на рабочем столе и в меню «Пуск». Рекомендуется большинству пользователей. |
           | `*.zip` | Портативная версия. Полностью распакуйте архив и запустите `tros.exe`. |
           | `*.sha256` | Контрольные суммы SHA-256 для проверки целостности файлов. |
+          | `*-setup.exe.sig` | Подпись Ed25519 для проверки установщика в tros. |
 
           ### Первый запуск
 
@@ -493,10 +562,10 @@ jobs:
           gh release create "$TAG" \
             "${name}-setup.exe" \
             "${name}-setup.exe.sha256" \
+            "${name}-setup.exe.sig" \
             "${name}.zip" \
             "${name}.zip.sha256" \
             --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
             --title "tros ${TAG}" \
             --notes-file release-notes.md \
             "${flags[@]}"

@@ -1439,7 +1439,10 @@ class TrosStrings {
       : 'Подключитесь, чтобы видеть активные соединения.';
 
   // Flutter supplies the pubspec version without the build number.
-  static const String appVersion = appBuildName ?? '0.1.0-beta';
+  static const String appVersion = String.fromEnvironment(
+    'TROS_UPDATE_VERSION',
+    defaultValue: appBuildName ?? '0.2.0-beta',
+  );
   String get versionLabel =>
       appVersion.replaceFirst('-beta', isEn ? ' beta' : ' бета');
 

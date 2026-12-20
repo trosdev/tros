@@ -1727,6 +1727,21 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             s.copyWith(localCrashReports: !s.localCrashReports),
           ),
         ),
+        if (Platform.isWindows)
+          _SettingRow(
+            icon: Icons.sync_rounded,
+            title: str.isEn ? 'Check for updates automatically' : 'Автопроверка обновлений',
+            subtitle: str.isEn
+                ? 'Check GitHub every 12 hours. Download only on request.'
+                : 'Раз в 12 часов на GitHub. Скачивание только по запросу.',
+            trailing: MonoSwitch(
+              value: s.autoCheckUpdates,
+              onChanged: (v) => ctrl.updateSettings(s.copyWith(autoCheckUpdates: v)),
+            ),
+            onTap: () => ctrl.updateSettings(
+              s.copyWith(autoCheckUpdates: !s.autoCheckUpdates),
+            ),
+          ),
         // 4. Reduce animations
         _SettingRow(
           icon: Icons.animation_rounded,

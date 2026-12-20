@@ -49,7 +49,8 @@ class _ConnectionControlState extends State<ConnectionControl>
   bool _hover = false;
   bool _focus = false;
   bool _keyboard = false;
-  bool get _enabled => widget.animate && !widget.phase.isBusy;
+  // A visible window can receive input before its animation state catches up.
+  bool get _enabled => !widget.phase.isBusy;
   bool get _locked => widget.phase.isActive && widget.requireHoldToStop;
 
   @override
@@ -70,6 +71,7 @@ class _ConnectionControlState extends State<ConnectionControl>
     super.didUpdateWidget(oldWidget);
     if (widget.phase != oldWidget.phase ||
         widget.requireHoldToStop != oldWidget.requireHoldToStop ||
+        (oldWidget.animate && !widget.animate) ||
         !_enabled) {
       _owner = null;
       _holdDeadline?.cancel();

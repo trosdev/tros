@@ -37,6 +37,9 @@ import '../engine/orchestrator/core_orchestrator.dart';
 import '../engine/platform/windows/windows_autostart.dart';
 import '../engine/platform/windows/windows_service_client.dart';
 
+// An installer restart restores the previous session without changing autoConnect.
+final resumeAfterUpdateProvider = Provider<bool?>((_) => null);
+
 class TrosAppState {
   const TrosAppState({
     this.initialized = false,
@@ -237,6 +240,7 @@ class TrosController extends Notifier<TrosAppState> {
   Timer? _autoSelectTimer;
   Timer? _autoSelectInitialTimer;
   bool _autoSelectInFlight = false;
+  bool _exitingForUpdate = false;
   int _autoSelectConsecutiveFails = 0;
   int _autoSelectGeneration = 0;
   SpeedTestCancelToken? _activeSpeedCancelToken;
@@ -383,7 +387,8 @@ class TrosController extends Notifier<TrosAppState> {
     });
     unawaited(_checkDueSubscriptionUpdates());
 
-    if (settings.autoConnect && state.selectedProfile != null) {
+    if ((ref.read(resumeAfterUpdateProvider) ?? settings.autoConnect) &&
+        state.selectedProfile != null) {
       _appendLog('APP', LogLevel.info, 'Автоподключение при запуске...');
       unawaited(toggleConnection());
     }
@@ -570,6 +575,48 @@ class TrosController extends Notifier<TrosAppState> {
           );
         }
       } catch (_) {}
+    }
+  }
+
+  /// Unlike normal exit, installation must not proceed on a best-effort stop.
+  /// Only called after UAC and a second check of the user's hold-to-stop policy.
+  Future<void> prepareForUpdate() async {
+    final before = await _orchestrator.checkServiceStatus();
+    if (!before.reachable && (state.serviceStatus.reachable ||
+        state.settings.killSwitch || state.serviceStatus.killSwitch)) {
+      throw StateError('Cannot confirm service status');
+    }
+    _exitingForUpdate = true;
+    _stopAutoSelectLoop();
+    _cancelActiveTunnelSpeedTest();
+    await _orchestrator.disconnect(forceCheckService: true);
+    var status = await _orchestrator.checkServiceStatus();
+    if (status.running || (before.reachable && !status.reachable)) {
+      throw StateError('Cannot confirm core shutdown');
+    }
+    if (status.killSwitch) {
+      await _orchestrator.setKillSwitch(enabled: false, settings: state.settings);
+      status = await _orchestrator.checkServiceStatus();
+      if (!status.reachable || status.killSwitch || status.running) {
+        throw StateError('Cannot confirm filter release');
+      }
+    }
+    state = state.copyWith(serviceStatus: status);
+  }
+
+  Future<void> recoverFromUpdate({required bool resume}) async {
+    if (!_exitingForUpdate) return;
+    _exitingForUpdate = false;
+    final settings = state.settings;
+    var status = await _orchestrator.checkServiceStatus();
+    if (settings.killSwitch && settings.killSwitchFirewallBlock &&
+        status.reachable && !status.killSwitch) {
+      status = await _orchestrator.setKillSwitch(enabled: true, settings: settings);
+    }
+    state = state.copyWith(serviceStatus: status);
+    if (resume && !status.running && !state.runtime.phase.isBusy &&
+        !state.runtime.phase.isActive) {
+      await toggleConnection();
     }
   }
 
@@ -1019,6 +1066,7 @@ class TrosController extends Notifier<TrosAppState> {
     AppSettings settings, {
     List<String>? preferredSpreadIds,
   }) async {
+    if (_exitingForUpdate) return;
     _stopAutoSelectLoop();
     final pool = _resolveAutoSelectPool(
       profile,
@@ -1370,7 +1418,7 @@ class TrosController extends Notifier<TrosAppState> {
   }
 
   Future<void> toggleConnection() async {
-    if (state.runtime.phase.isBusy) return;
+    if (_exitingForUpdate || state.runtime.phase.isBusy) return;
     if (state.runtime.phase.isActive) {
       _stopAutoSelectLoop();
       _cancelActiveTunnelSpeedTest();
