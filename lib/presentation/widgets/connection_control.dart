@@ -19,9 +19,13 @@ class ConnectionControl extends StatefulWidget {
     required this.phase,
     required this.animate,
     required this.hasProfile,
+    this.setupRequired = false,
     required this.requireHoldToStop,
     required this.onShortTapBlocked,
     required this.onTap,
+    this.holdLabel,
+    this.holdHint,
+    this.holdIcon,
     this.onDyeComplete,
     required this.builder,
   });
@@ -29,9 +33,13 @@ class ConnectionControl extends StatefulWidget {
   final VpnPhase phase;
   final bool animate;
   final bool hasProfile;
+  final bool setupRequired;
   final bool requireHoldToStop;
   final VoidCallback onShortTapBlocked;
   final VoidCallback onTap;
+  final String? holdLabel;
+  final String? holdHint;
+  final IconData? holdIcon;
   final VoidCallback? onDyeComplete;
   final Widget Function(Widget action, Widget knot) builder;
 
@@ -196,7 +204,8 @@ class _ConnectionControlState extends State<ConnectionControl>
       VpnPhase.switching => str.isEn ? 'Switching' : 'Смена узла',
       VpnPhase.disconnecting => str.isEn ? 'Disconnecting' : 'Остановка',
       VpnPhase.connected =>
-        _locked ? str.holdToStopAction : str.disconnectAction,
+        _locked ? (widget.holdLabel ?? str.holdToStopAction) : str.disconnectAction,
+      _ when widget.setupRequired => str.isEn ? 'Set up' : 'Настроить',
       _ when !widget.hasProfile => str.addProfile,
       VpnPhase.error => str.retryAction,
       VpnPhase.disconnected => str.connectAction,
@@ -224,7 +233,7 @@ class _ConnectionControlState extends State<ConnectionControl>
       button: true,
       enabled: _enabled,
       label: label,
-      hint: _locked ? str.ksHoldHint : null,
+      hint: _locked ? (widget.holdHint ?? str.ksHoldHint) : null,
       onTap: !_enabled
           ? null
           : _locked
@@ -297,8 +306,12 @@ class _ConnectionControlState extends State<ConnectionControl>
                             Icon(
                               busy
                                   ? Icons.hourglass_empty_rounded
+                                  : widget.setupRequired && !active
+                                  ? Icons.tune_rounded
                                   : !widget.hasProfile && !active
                                   ? Icons.add
+                                  : _locked && widget.holdIcon != null
+                                  ? widget.holdIcon
                                   : Icons.power_settings_new_rounded,
                               size: 18,
                               color: fg,
@@ -326,7 +339,7 @@ class _ConnectionControlState extends State<ConnectionControl>
       ),
     );
     final knot = Tooltip(
-      message: _locked ? str.ksHoldHint : label,
+      message: _locked ? (widget.holdHint ?? str.ksHoldHint) : label,
       // Hover still shows the hint. A held press belongs to the command.
       triggerMode: TooltipTriggerMode.manual,
       ignorePointer: true,

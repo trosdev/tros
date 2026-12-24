@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -214,18 +215,22 @@ class _TrosPowerButtonState extends State<TrosPowerButton>
   late final RopeTravel _travel;
   _RopeSurface? _surface;
   bool _onTop = false;
-  bool _foreground = true;
+
+  // On Windows a visible window can lose focus without being minimized.
+  bool get _lifecycleVisible =>
+      switch (WidgetsBinding.instance.lifecycleState) {
+        null || AppLifecycleState.resumed => true,
+        AppLifecycleState.inactive =>
+          defaultTargetPlatform == TargetPlatform.windows,
+        _ => false,
+      };
 
   @override
   void initState() {
     super.initState();
     _motion = RopeMotion(this, widget.phase);
     _travel = RopeTravel(this);
-    final binding = WidgetsBinding.instance;
-    binding.addObserver(this);
-    _foreground =
-        binding.lifecycleState == null ||
-        binding.lifecycleState == AppLifecycleState.resumed;
+    WidgetsBinding.instance.addObserver(this);
     _watchDye();
     _load();
   }
@@ -258,8 +263,7 @@ class _TrosPowerButtonState extends State<TrosPowerButton>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    _foreground = state == AppLifecycleState.resumed;
-    if (!_foreground) widget.onDyeComplete?.call();
+    if (!_lifecycleVisible) widget.onDyeComplete?.call();
     _syncDrift();
   }
 
@@ -302,7 +306,7 @@ class _TrosPowerButtonState extends State<TrosPowerButton>
           widget.visible &&
           !widget.reduce &&
           _onTop &&
-          _foreground &&
+          _lifecycleVisible &&
           _surface != null,
       phase: widget.phase,
     );

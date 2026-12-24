@@ -428,6 +428,12 @@ class TrosStrings {
 
   String get genAutoStart =>
       isEn ? 'Start at login' : 'Запускать при входе в систему';
+  String get genAutoStartUnavailable => isEn
+      ? 'This copy of tros does not manage Windows startup.'
+      : 'Эта копия tros не управляет автозапуском Windows.';
+  String get genAutoConnect => isEn
+      ? 'Connect when tros starts'
+      : 'Подключаться при запуске tros';
   String get genStartMinimized =>
       isEn ? 'Start minimized' : 'Запускать свернутым';
 
@@ -715,6 +721,9 @@ class TrosStrings {
   String get ksHomeBlockedBanner => isEn
       ? 'Kill Switch blocks internet access outside the tunnel'
       : 'Kill Switch блокирует доступ в интернет вне туннеля';
+  String get ksHomeUnconfirmed => isEn
+      ? 'Kill Switch protection is unconfirmed. Check the Windows service.'
+      : 'Защита Kill Switch не подтверждена. Проверьте службу Windows.';
   String get ksTurnOffShort => isEn ? 'Turn off' : 'Выключить';
   String get ksHoldHint => isEn
       ? 'Hold the connect button for 1.5s to disconnect'
@@ -1441,7 +1450,7 @@ class TrosStrings {
   // Flutter supplies the pubspec version without the build number.
   static const String appVersion = String.fromEnvironment(
     'TROS_UPDATE_VERSION',
-    defaultValue: appBuildName ?? '0.2.0-beta',
+    defaultValue: appBuildName ?? '0.2.1-beta',
   );
   String get versionLabel =>
       appVersion.replaceFirst('-beta', isEn ? ' beta' : ' бета');

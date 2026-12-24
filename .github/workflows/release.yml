@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Версия релиза (например, v0.2.0-beta)"
+        description: "Версия релиза (например, v0.2.1-beta)"
         required: true
-        default: "v0.2.0-beta"
+        default: "v0.2.1-beta"
         type: string
 
 permissions:
@@ -32,6 +32,9 @@ jobs:
     if: github.event_name != 'push' || github.event.deleted == false
     runs-on: windows-2022
     timeout-minutes: 60
+    outputs:
+      changes_en: ${{ steps.changes.outputs.en }}
+      changes_ru: ${{ steps.changes.outputs.ru }}
 
     defaults:
       run:
@@ -99,6 +102,22 @@ jobs:
           Write-Host "Release tag: $env:TAG"
           Write-Host "Application version: $version"
           Write-Host "Windows file version: $fileVersion"
+
+      - name: Read this version's release notes from README
+        id: changes
+        run: |
+          $readme = Get-Content -LiteralPath 'README.md' -Raw -Encoding utf8
+          $headings = @{ en = "What's new in"; ru = 'Что изменилось в' }
+          foreach ($language in $headings.Keys) {
+            $heading = [regex]::Escape("### $($headings[$language]) $env:TAG")
+            $section = [regex]::Match($readme, "(?ms)^$heading\r?\n.*?(?=^#{2,3} |\z)").Value.Trim()
+            if (-not $section) {
+              Write-Warning "No $language changelog for $env:TAG. Skipping this section."
+              continue
+            }
+            $end = [guid]::NewGuid().ToString()
+            "$language<<$end", $section, $end | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
 
       # --------------------------------------------------
       # Environment
@@ -190,8 +209,8 @@ jobs:
       - name: Install Flutter dependencies
         run: flutter pub get --enforce-lockfile
 
-      - name: Check release selection, signature binding and downgrade protection
-        run: flutter test --no-pub test/app_update_test.dart
+      - name: Check updates and Windows component setup
+        run: flutter test --no-pub test/app_update_test.dart test/windows_setup_test.dart
 
       - name: Build Flutter application
         run: >-
@@ -391,13 +410,154 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  # Exercise the actual installers on disposable Windows runners, without
+  # repository credentials, signing secrets, user profiles or a live tunnel.
+  verify_upgrade:
+    name: Verify Windows upgrade (${{ matrix.route }})
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        route: [manual, in-app]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tros-windows-x64
+          path: dist
+
+      - name: Check in-place upgrade, service, shortcuts and startup
+        shell: pwsh
+        env:
+          ROUTE: ${{ matrix.route }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:TAG.Substring(1)
+          $base = '0.2.0-beta'
+          $old = Join-Path $env:RUNNER_TEMP 'previous-setup.exe'
+          $expected = '29727113279b9ece4fa2ccdbdddbe1a58dd67397e377f3eb20250c9f8065a60d'
+          $url = "https://github.com/trosdev/tros/releases/download/v$base/tros-v$base-windows-x64-setup.exe"
+          Invoke-WebRequest -Uri $url -OutFile $old -MaximumRetryCount 3 -TimeoutSec 90
+          if ((Get-FileHash -LiteralPath $old).Hash -ne $expected) {
+            throw 'Unexpected previous installer. Refusing to run it.'
+          }
+
+          $bundle = "dist/tros-$env:TAG-windows-x64"
+          $setup = (Resolve-Path -LiteralPath "$bundle-setup.exe").Path
+          $reference = Join-Path $env:RUNNER_TEMP 'expected-bundle'
+          Expand-Archive -LiteralPath "$bundle.zip" -DestinationPath $reference
+          $app = Join-Path $env:ProgramFiles 'tros upgrade CI'
+          $exe = Join-Path $app 'tros.exe'
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{D431B570-98EB-4C55-AC8E-6D72708C5309}_is1'
+          $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          if ((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath $app) -or
+              (Get-Service -Name TrosVpnService -ErrorAction SilentlyContinue)) {
+            throw 'Expected a clean Windows runner.'
+          }
+
+          function Start-TrosSetup([string]$File, [string[]]$Extra = @()) {
+            $options = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/SP-', '/NORESTART',
+                         '/NOCANCEL', '/LANG=english') + $Extra
+            Start-Process -FilePath $File -ArgumentList $options -PassThru -WindowStyle Hidden
+          }
+          function Wait-TrosSetup([Diagnostics.Process]$Process, [int]$ExpectedCode = 0) {
+            if (-not $Process.WaitForExit(120000)) { throw 'Setup timed out.' }
+            if ($Process.ExitCode -ne $ExpectedCode) {
+              throw "Setup exited with $($Process.ExitCode), expected $ExpectedCode."
+            }
+          }
+          function Assert-TrosInstall([string]$Version) {
+            $info = Get-ItemProperty -LiteralPath $key
+            if ($info.DisplayVersion -cne $Version -or
+                $info.InstallLocation.TrimEnd('\') -ne $app -or
+                -not (Test-Path -LiteralPath "$app\uninstall\unins000.exe")) {
+              throw "Unexpected installation registration for $Version."
+            }
+          }
+
+          # A non-default directory catches upgrades accidentally installed side by side.
+          Wait-TrosSetup (Start-TrosSetup $old @("/DIR=`"$app`"", '/TASKS=desktopicon'))
+          Assert-TrosInstall $base
+          & "$app\cores\tros-service.exe" install
+          if ($LASTEXITCODE -ne 0) { throw 'Could not register the previous service.' }
+          $service = Get-Service -Name TrosVpnService
+          $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+          $service.Dispose()
+          $oldPid = (Get-CimInstance Win32_Service -Filter "Name='TrosVpnService'").ProcessId
+          $oldHash = (Get-FileHash -LiteralPath $exe).Hash
+          if (-not (Test-Path -LiteralPath $runKey)) {
+            New-Item -Path $runKey -Force | Out-Null
+          }
+
+          if ($env:ROUTE -eq 'manual') {
+            # A stable release outranks a beta with the same numeric version.
+            $higher = if ($version.Contains('-')) { $version.Split('-')[0] } else { '99999.0.0' }
+            Set-ItemProperty -LiteralPath $key -Name DisplayVersion -Value $higher
+            try {
+              Wait-TrosSetup (Start-TrosSetup $setup) 7
+              Assert-TrosInstall $higher
+              if ((Get-FileHash -LiteralPath $exe).Hash -ne $oldHash -or
+                  (Get-CimInstance Win32_Service -Filter "Name='TrosVpnService'").ProcessId -ne $oldPid) {
+                throw 'Downgrade refusal modified the client or restarted the service.'
+              }
+            } finally {
+              Set-ItemProperty -LiteralPath $key -Name DisplayVersion -Value $base
+            }
+            $stale = '"C:\Old Client\tros.exe" --minimized'
+            New-ItemProperty -LiteralPath $runKey -Name tros -Value $stale -PropertyType String | Out-Null
+            Wait-TrosSetup (Start-TrosSetup $setup)
+            $startup = Get-ItemPropertyValue -LiteralPath $runKey -Name tros
+            if ($startup -ne ('"' + $exe + '" --minimized')) { throw 'Stale startup command.' }
+          } else {
+            # Stand in for the old UI at the exact named-event handoff boundary.
+            $token = [Guid]::NewGuid().ToString()
+            $prefix = "Local\TrosUpdate-$token"
+            $mutex = [Threading.Mutex]::new($false, 'Local\TrosVpnClientSingleInstanceMutex')
+            $ready = [Threading.EventWaitHandle]::new($false, 'ManualReset', "$prefix-ready")
+            $stopped = [Threading.EventWaitHandle]::new($false, 'ManualReset', "$prefix-stopped")
+            try {
+              $process = Start-TrosSetup $setup @("/TROSUPDATE=$token", "/TROSFROM=$base")
+              if (-not $ready.WaitOne(60000)) { throw 'Installer did not request shutdown.' }
+              $stopped.Set() | Out-Null
+              $mutex.Dispose()
+              Wait-TrosSetup $process
+            } finally {
+              $mutex.Dispose()
+              $ready.Dispose()
+              $stopped.Dispose()
+            }
+            Start-Sleep -Seconds 5
+            $clients = @(Get-Process -Name tros | Where-Object { $_.Path -eq $exe })
+            if ($clients.Count -ne 1) { throw 'Expected one restarted client.' }
+            if ((Get-ItemProperty -LiteralPath $runKey).tros) { throw 'Setup enabled startup.' }
+          }
+
+          Assert-TrosInstall $version
+          $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut("$env:PUBLIC\Desktop\tros.lnk")
+          if ($shortcut.TargetPath -ne $exe) { throw 'Desktop shortcut points to another copy.' }
+          foreach ($part in @('tros.exe', 'data\app.so', 'cores\tros-service.exe')) {
+            if ((Get-FileHash -LiteralPath "$app\$part").Hash -ne
+                (Get-FileHash -LiteralPath "$reference\$part").Hash) {
+              throw "Installed file does not match the release bundle: $part"
+            }
+          }
+          $running = Get-CimInstance Win32_Service -Filter "Name='TrosVpnService'"
+          if ($running.State -ne 'Running' -or $running.ProcessId -eq $oldPid -or
+              (Get-FileHash -LiteralPath "$env:ProgramData\tros\service\tros-service.exe").Hash -ne
+              (Get-FileHash -LiteralPath "$app\cores\tros-service.exe").Hash) {
+            throw 'Installed Windows service was not updated and restarted.'
+          }
+
   # ------------------------------------------------------
   # GitHub Release
   # ------------------------------------------------------
 
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, verify_upgrade]
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -481,6 +641,8 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          CHANGES_EN: ${{ needs.build.outputs.changes_en }}
+          CHANGES_RU: ${{ needs.build.outputs.changes_ru }}
         run: |
           set -euo pipefail
 
@@ -505,6 +667,11 @@ jobs:
           > [!IMPORTANT]
           > This is an early beta. A security audit of the source code is currently underway.
 
+          EOF
+          printf '%s\n\n' "$CHANGES_EN" >> release-notes.md
+          cat >> release-notes.md <<'EOF'
+          **Already using tros?** Choose **About → Check for updates**, or quit tros from the system tray and run the installer in the existing folder. During installation Kill Switch pauses and traffic may go directly. If v0.2.0-beta asks you to disconnect first, check the connection on Home after restarting.
+
           ### Downloads
 
           | File | Description |
@@ -519,8 +686,8 @@ jobs:
           1. Download and run the Windows installer.
           2. Follow the installation wizard.
           3. Launch tros.
-          4. Open **Settings → Engine & cores**.
-          5. Install the required core and Windows background service.
+          4. If prompted, choose **Automatic setup** or select components in **Manual setup**.
+          5. Approve the Windows service prompt. If you skipped setup, click **Finish setup** on Home.
           6. Import your server configuration or subscription.
 
           The Windows service executable is included. Third-party cores are distributed separately.
@@ -533,6 +700,11 @@ jobs:
 
           > [!IMPORTANT]
           > Это ранняя бета-версия. Сейчас мы проводим аудит безопасности исходного кода.
+
+          EOF
+          printf '%s\n\n' "$CHANGES_RU" >> release-notes.md
+          cat >> release-notes.md <<'EOF'
+          **Уже пользуетесь tros?** Откройте **О программе → Проверить обновления** или завершите работу tros через трей и запустите установщик в прежней папке. Во время установки Kill Switch приостанавливается и трафик может идти напрямую. Если v0.2.0-beta попросит сначала отключиться, проверьте соединение на главной после перезапуска.
 
           ### Загрузка
 
@@ -548,8 +720,8 @@ jobs:
           1. Скачайте и запустите установщик Windows.
           2. Следуйте инструкциям мастера установки.
           3. Запустите tros.
-          4. Откройте **Настройки → Движок и ядра**.
-          5. Установите необходимое ядро и фоновую службу Windows.
+          4. Если открылась настройка, выберите **Автоматическая настройка** или укажите компоненты вручную.
+          5. Подтвердите запрос Windows для службы. Если пропустили этот шаг, нажмите **Завершить настройку** на главной.
           6. Импортируйте конфигурацию сервера или подписку.
 
           Исполняемый файл службы Windows включён в комплект. Сторонние ядра распространяются отдельно.

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show protected;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 
@@ -36,6 +37,7 @@ import '../engine/contracts/core_adapter.dart';
 import '../engine/orchestrator/core_orchestrator.dart';
 import '../engine/platform/windows/windows_autostart.dart';
 import '../engine/platform/windows/windows_service_client.dart';
+import 'windows_setup.dart';
 
 // An installer restart restores the previous session without changing autoConnect.
 final resumeAfterUpdateProvider = Provider<bool?>((_) => null);
@@ -43,6 +45,9 @@ final resumeAfterUpdateProvider = Provider<bool?>((_) => null);
 class TrosAppState {
   const TrosAppState({
     this.initialized = false,
+    this.setupGate = SetupGate.ready,
+    this.settingUp = false,
+    this.serviceRegistered = false,
     this.settings = const AppSettings(),
     this.profiles = const [],
     this.subscriptions = const [],
@@ -71,6 +76,31 @@ class TrosAppState {
   });
 
   final bool initialized;
+  final SetupGate setupGate;
+  final bool settingUp;
+  final bool serviceRegistered;
+  bool get connectionAllowed =>
+      initialized && setupGate == SetupGate.ready && !settingUp;
+
+  WindowsSetupPlan get setupPlan {
+    final tun = settings.effectiveForCore.connectionMode == ConnectionMode.tun;
+    final profile = selectedProfile;
+    return WindowsSetupPlan(
+      tun: tun,
+      resolution: profile == null ? null : resolveCoreFor(profile),
+      registered: serviceRegistered,
+      installed: {
+        if (serviceRegistered && serviceStatus.reachable && serviceStatus.elevated &&
+            serviceStatus.version.isNotEmpty)
+          SetupPart.service,
+        for (final binary in coreBinaries)
+          if (binary.isInstalled && binary.versionText != null &&
+              (!(tun || binary.coreType == VpnCoreType.amneziaWg) ||
+                  binary.readyForService))
+            SetupPart.forEngine(binary.coreType),
+      },
+    );
+  }
   final AppSettings settings;
   final List<ServerProfile> profiles;
   final List<Subscription> subscriptions;
@@ -162,6 +192,9 @@ class TrosAppState {
 
   TrosAppState copyWith({
     bool? initialized,
+    SetupGate? setupGate,
+    bool? settingUp,
+    bool? serviceRegistered,
     AppSettings? settings,
     List<ServerProfile>? profiles,
     List<Subscription>? subscriptions,
@@ -193,6 +226,9 @@ class TrosAppState {
   }) {
     return TrosAppState(
       initialized: initialized ?? this.initialized,
+      setupGate: setupGate ?? this.setupGate,
+      settingUp: settingUp ?? this.settingUp,
+      serviceRegistered: serviceRegistered ?? this.serviceRegistered,
       settings: settings ?? this.settings,
       profiles: profiles ?? this.profiles,
       subscriptions: subscriptions ?? this.subscriptions,
@@ -232,7 +268,7 @@ class TrosController extends Notifier<TrosAppState> {
   static const _uuid = Uuid();
   static const _maxLogEntries = 1500;
 
-  late final TrosStorage _storage;
+  final _storage = TrosStorage();
   late final SubscriptionService _subscriptionService;
   late final CoreDownloaderService _coreDownloader;
   late final CoreOrchestrator _orchestrator;
@@ -241,6 +277,7 @@ class TrosController extends Notifier<TrosAppState> {
   Timer? _autoSelectInitialTimer;
   bool _autoSelectInFlight = false;
   bool _exitingForUpdate = false;
+  bool _connectAfterSetup = false;
   int _autoSelectConsecutiveFails = 0;
   int _autoSelectGeneration = 0;
   SpeedTestCancelToken? _activeSpeedCancelToken;
@@ -248,7 +285,6 @@ class TrosController extends Notifier<TrosAppState> {
 
   @override
   TrosAppState build() {
-    _storage = TrosStorage();
     _subscriptionService = SubscriptionService();
     _coreDownloader = CoreDownloaderService();
     _orchestrator = CoreOrchestrator(
@@ -278,8 +314,26 @@ class TrosController extends Notifier<TrosAppState> {
       unawaited(_orchestrator.dispose());
     });
 
-    unawaited(_bootstrap());
+    unawaited(_start());
     return const TrosAppState();
+  }
+
+  Future<void> _start() async {
+    try {
+      await _bootstrap();
+    } catch (error) {
+      if (!ref.mounted) return;
+      _appendLog('APP', LogLevel.error, 'Ошибка подготовки клиента: $error');
+      if (Platform.isWindows && !state.initialized) {
+        state = state.copyWith(setupGate: SetupGate.scanFailed);
+      }
+    }
+  }
+
+  Future<void> retryStartup() async {
+    if (state.setupGate != SetupGate.scanFailed) return;
+    state = state.copyWith(setupGate: SetupGate.ready);
+    await _start();
   }
 
   void setUiVisible(bool visible) {
@@ -289,6 +343,9 @@ class TrosController extends Notifier<TrosAppState> {
   }
 
   Future<void> _bootstrap() async {
+    // Probe loopback while preferences and binaries load. Reuse this response
+    // during recovery instead of waiting for two timeouts on a clean Windows PC.
+    final serviceProbe = _orchestrator.checkServiceStatus();
     var settings = await _storage.loadSettings();
     var settingsDirty = false;
     LocalCrashLogger.enabled = settings.localCrashReports;
@@ -314,10 +371,15 @@ class TrosController extends Notifier<TrosAppState> {
       }
     } catch (_) {}
     if (Platform.isWindows) {
-      final regAutoStart = await WindowsAutostart.isEnabled();
-      if (regAutoStart != settings.autoStart) {
-        settings = settings.copyWith(autoStart: regAutoStart);
-        settingsDirty = true;
+      if (!WindowsAutostart.repair()) {
+        _appendLog('WINDOWS', LogLevel.warn, 'Не удалось обновить путь автозапуска tros.');
+      }
+      if (WindowsAutostart.canManage) {
+        final regAutoStart = WindowsAutostart.isEnabled;
+        if (regAutoStart != settings.autoStart) {
+          settings = settings.copyWith(autoStart: regAutoStart);
+          settingsDirty = true;
+        }
       }
     }
     if (settingsDirty) {
@@ -345,15 +407,27 @@ class TrosController extends Notifier<TrosAppState> {
     final ruleSets = await _orchestrator.refreshRuleSetPaths(
       xrayBinaryPath: xrayPath,
     );
-    var svcStatus = await _orchestrator.checkServiceStatus();
+    final resumeAfterUpdate = ref.read(resumeAfterUpdateProvider);
+    final strict = Platform.isWindows &&
+        settings.killSwitch &&
+        settings.killSwitchFirewallBlock;
+    var svcStatus = await serviceProbe;
+    // The SCM can report RUNNING just before the local service API is ready.
+    final restoringTun = resumeAfterUpdate == true &&
+        settings.connectionMode == ConnectionMode.tun;
+    final registered = WindowsServiceClient.registeredAt(
+      CoreOrchestrator.trustedServiceBinaryPath(),
+    );
+    if (registered || (resumeAfterUpdate != null && (strict || restoringTun))) {
+      for (var i = 1; i <= 3 && !svcStatus.reachable; i++) {
+        await Future<void>.delayed(Duration(milliseconds: 250 * i));
+        svcStatus = await _orchestrator.checkServiceStatus();
+      }
+    }
     final warpAccount = await WarpService.loadAccount();
 
     // Strict Kill Switch re-arm on app launch if left enabled from previous session.
-    if (Platform.isWindows &&
-        settings.killSwitch &&
-        settings.killSwitchFirewallBlock &&
-        svcStatus.reachable &&
-        !svcStatus.killSwitch) {
+    if (strict && svcStatus.reachable && !svcStatus.killSwitch) {
       try {
         svcStatus = await _orchestrator.setKillSwitch(
           enabled: true,
@@ -364,8 +438,11 @@ class TrosController extends Notifier<TrosAppState> {
       }
     }
 
-    state = state.copyWith(
+    await _orchestrator.initialize(startupService: svcStatus);
+    final previous = Platform.isWindows ? await _storage.loadSetupComponents() : null;
+    final snapshot = state.copyWith(
       initialized: true,
+      serviceRegistered: registered,
       settings: settings,
       profiles: profiles,
       subscriptions: subscriptions,
@@ -379,7 +456,18 @@ class TrosController extends Notifier<TrosAppState> {
       warpAccount: warpAccount,
     );
 
-    await _orchestrator.initialize();
+    final restored = resumeAfterUpdate ?? settings.autoConnect;
+    final showSetup = Platform.isWindows && snapshot.setupPlan.needsSetup(
+      previous == null ? null : {
+        for (final part in SetupPart.values)
+          if (previous.contains(part.name)) part,
+      },
+      restoring: resumeAfterUpdate == true || strict,
+    );
+    _connectAfterSetup = showSetup && restored && snapshot.selectedProfile != null;
+    state = snapshot.copyWith(
+      setupGate: showSetup ? SetupGate.choose : SetupGate.ready,
+    );
 
     _subAutoUpdateTimer?.cancel();
     _subAutoUpdateTimer = Timer.periodic(const Duration(minutes: 30), (_) {
@@ -387,14 +475,27 @@ class TrosController extends Notifier<TrosAppState> {
     });
     unawaited(_checkDueSubscriptionUpdates());
 
-    if ((ref.read(resumeAfterUpdateProvider) ?? settings.autoConnect) &&
+    if (state.connectionAllowed && restored &&
+        !state.runtime.phase.isActive &&
+        !state.runtime.phase.isBusy &&
         state.selectedProfile != null) {
+      if (resumeAfterUpdate != null &&
+          strict &&
+          (!svcStatus.reachable || !svcStatus.killSwitch)) {
+        _appendLog(
+          'KILLSWITCH',
+          LogLevel.error,
+          'После обновления не удалось подтвердить защиту. Проверьте службу tros.',
+        );
+        return;
+      }
       _appendLog('APP', LogLevel.info, 'Автоподключение при запуске...');
       unawaited(toggleConnection());
     }
   }
 
   Future<void> _checkDueSubscriptionUpdates() async {
+    if (!state.connectionAllowed || _exitingForUpdate) return;
     final now = DateTime.now();
     for (final sub in state.subscriptions) {
       if (sub.autoUpdateHours <= 0) continue;
@@ -407,6 +508,12 @@ class TrosController extends Notifier<TrosAppState> {
   }
 
   Future<void> refreshCoreBinaries() async {
+    final registered = WindowsServiceClient.registeredAt(
+      CoreOrchestrator.trustedServiceBinaryPath(),
+    );
+    final service = state.settingUp && !registered
+        ? Future.value(const TrosServiceStatus())
+        : _orchestrator.checkServiceStatus();
     final binaries = await _orchestrator.detectBinaries(forceRefresh: true);
     final xrayPath = binaries
         .where((b) => b.coreType == VpnCoreType.xray)
@@ -415,16 +522,112 @@ class TrosController extends Notifier<TrosAppState> {
     final ruleSets = await _orchestrator.refreshRuleSetPaths(
       xrayBinaryPath: xrayPath,
     );
-    final svcStatus = await _orchestrator.checkServiceStatus();
+    final svcStatus = await service;
     state = state.copyWith(
       coreBinaries: binaries,
       ruleSets: ruleSets,
       serviceStatus: svcStatus,
+      serviceRegistered: registered,
     );
   }
 
-  Future<String?> downloadOrUpdateCore(VpnCoreType coreType) async {
-    if (state.downloadingCore != null) return null;
+  void openSetup() {
+    if (!state.initialized || state.settingUp || state.runtime.phase.isActive ||
+        state.runtime.phase.isBusy || _exitingForUpdate) {
+      return;
+    }
+    state = state.copyWith(setupGate: SetupGate.choose);
+  }
+
+  void skipSetup() {
+    if (state.setupGate == SetupGate.choose && !state.settingUp) {
+      _connectAfterSetup = false;
+      state = state.copyWith(setupGate: SetupGate.skipped);
+    }
+  }
+
+  Future<void> setupWindows(Set<SetupPart> selected) async {
+    if (state.setupGate != SetupGate.choose || state.settingUp ||
+        state.isManagingService || state.downloadingCore != null ||
+        state.runtime.phase.isActive || state.runtime.phase.isBusy || _exitingForUpdate) {
+      throw const SetupFailure(SetupIssue.busy);
+    }
+    state = state.copyWith(settingUp: true);
+    try {
+      await installSetupParts(
+        selected: selected,
+        scan: () async {
+          await refreshCoreBinaries();
+          return state.setupPlan;
+        },
+        install: (part) async {
+          if (part == SetupPart.service) {
+            await _setupService();
+            return;
+          }
+          final error = await downloadOrUpdateCore(part.engine!, refresh: false);
+          if (error != null) throw SetupFailure(SetupIssue.download, part);
+        },
+      );
+      final settings = state.settings;
+      if (settings.killSwitch && settings.killSwitchFirewallBlock &&
+          !state.serviceStatus.killSwitch) {
+        try {
+          final status = await _orchestrator.setKillSwitch(enabled: true, settings: settings);
+          state = state.copyWith(serviceStatus: status);
+          if (!status.killSwitch) throw StateError('No filters');
+        } catch (_) {
+          throw const SetupFailure(SetupIssue.protection);
+        }
+      }
+      await _storage.saveSetupComponents(
+        state.setupPlan.expand(selected).map((part) => part.name).toList(),
+      );
+      state = state.copyWith(setupGate: SetupGate.ready);
+    } on SetupFailure {
+      rethrow;
+    } catch (error) {
+      _appendLog('SETUP', LogLevel.error, 'Ошибка проверки компонентов: $error');
+      throw const SetupFailure(SetupIssue.verify);
+    } finally {
+      if (ref.mounted) state = state.copyWith(settingUp: false);
+    }
+    if (!ref.mounted) return;
+    unawaited(_checkDueSubscriptionUpdates());
+    if (_connectAfterSetup) {
+      _connectAfterSetup = false;
+      if (!state.runtime.phase.isActive && !state.runtime.phase.isBusy) {
+        unawaited(toggleConnection());
+      }
+    }
+  }
+
+  @protected
+  Future<bool> startSetupService({required bool startOnly}) async {
+    if (await _orchestrator.findServiceBinaryPath() == null) {
+      throw const SetupFailure(SetupIssue.missingService, SetupPart.service);
+    }
+    return _orchestrator.installWindowsService(startOnly: startOnly);
+  }
+
+  Future<void> _setupService({bool reinstall = false}) async {
+    state = state.copyWith(isManagingService: true);
+    try {
+      final started = await startSetupService(
+        startOnly: !reinstall && state.serviceRegistered && !state.serviceStatus.reachable,
+      );
+      if (!started) throw const SetupFailure(SetupIssue.service, SetupPart.service);
+    } on ProcessException catch (error) {
+      throw SetupFailure.service(error.errorCode);
+    } on TimeoutException {
+      throw const SetupFailure(SetupIssue.service, SetupPart.service);
+    } finally {
+      if (ref.mounted) state = state.copyWith(isManagingService: false);
+    }
+  }
+
+  Future<String?> downloadOrUpdateCore(VpnCoreType coreType, {bool refresh = true}) async {
+    if (state.downloadingCore != null) return 'Загрузка уже идёт';
     state = state.copyWith(downloadingCore: coreType);
     try {
       // P1.9: Stop active core if we are updating the currently running binary,
@@ -440,7 +643,7 @@ class TrosController extends Notifier<TrosAppState> {
 
       // P0.1: When TrosVpnService (>= 1.4.0) is reachable, install verified official
       // binaries straight into admin-protected C:\ProgramData\tros\cores (0 UAC prompts!).
-      final svcStatus = Platform.isWindows
+      final svcStatus = Platform.isWindows && (!state.settingUp || state.serviceRegistered)
           ? await _orchestrator.checkServiceStatus()
           : const TrosServiceStatus();
       if (Platform.isWindows &&
@@ -467,7 +670,7 @@ class TrosController extends Notifier<TrosAppState> {
           'Ядро ${coreType.badge} обновлено до ${res.versionTag} (${res.installedPath}).',
         );
       }
-      await refreshCoreBinaries();
+      if (refresh) await refreshCoreBinaries();
       state = state.copyWith(clearDownloadingCore: true);
       return null;
     } catch (e) {
@@ -479,7 +682,12 @@ class TrosController extends Notifier<TrosAppState> {
 
   Future<void> refreshServiceStatus() async {
     final svcStatus = await _orchestrator.checkServiceStatus();
-    state = state.copyWith(serviceStatus: svcStatus);
+    state = state.copyWith(
+      serviceStatus: svcStatus,
+      serviceRegistered: WindowsServiceClient.registeredAt(
+        CoreOrchestrator.trustedServiceBinaryPath(),
+      ),
+    );
   }
 
   /// Actively verifies both `TrosVpnService` health AND real Windows Firewall
@@ -580,8 +788,9 @@ class TrosController extends Notifier<TrosAppState> {
 
   /// Unlike normal exit, installation must not proceed on a best-effort stop.
   /// Only called after UAC and a second check of the user's hold-to-stop policy.
-  Future<void> prepareForUpdate() async {
+  Future<void> prepareForUpdate({required void Function() confirmSession}) async {
     final before = await _orchestrator.checkServiceStatus();
+    confirmSession();
     if (!before.reachable && (state.serviceStatus.reachable ||
         state.settings.killSwitch || state.serviceStatus.killSwitch)) {
       throw StateError('Cannot confirm service status');
@@ -609,29 +818,34 @@ class TrosController extends Notifier<TrosAppState> {
     _exitingForUpdate = false;
     final settings = state.settings;
     var status = await _orchestrator.checkServiceStatus();
-    if (settings.killSwitch && settings.killSwitchFirewallBlock &&
-        status.reachable && !status.killSwitch) {
-      status = await _orchestrator.setKillSwitch(enabled: true, settings: settings);
+    final strict = settings.killSwitch && settings.killSwitchFirewallBlock;
+    try {
+      if (strict && status.reachable && !status.killSwitch) {
+        status = await _orchestrator.setKillSwitch(enabled: true, settings: settings);
+      }
+    } finally {
+      state = state.copyWith(serviceStatus: status);
     }
-    state = state.copyWith(serviceStatus: status);
+    if (strict && (!status.reachable || !status.killSwitch)) {
+      throw StateError('Cannot confirm filter recovery');
+    }
     if (resume && !status.running && !state.runtime.phase.isBusy &&
         !state.runtime.phase.isActive) {
       await toggleConnection();
     }
   }
 
-  Future<void> installWindowsService() async {
-    if (state.isManagingService) return;
-    state = state.copyWith(isManagingService: true);
+  Future<SetupIssue?> installWindowsService() async {
+    if (state.isManagingService || state.settingUp) return SetupIssue.busy;
     try {
-      await _orchestrator.installWindowsService();
-      final svcStatus = await _orchestrator.checkServiceStatus();
-      state = state.copyWith(
-        serviceStatus: svcStatus,
-        isManagingService: false,
-      );
+      await _setupService(reinstall: true);
+      await refreshServiceStatus();
+      return state.setupPlan.installed.contains(SetupPart.service)
+          ? null : SetupIssue.service;
+    } on SetupFailure catch (failure) {
+      return failure.issue;
     } catch (_) {
-      state = state.copyWith(isManagingService: false);
+      return SetupIssue.service;
     }
   }
 
@@ -640,11 +854,8 @@ class TrosController extends Notifier<TrosAppState> {
     state = state.copyWith(isManagingService: true);
     try {
       await _orchestrator.uninstallWindowsService();
-      final svcStatus = await _orchestrator.checkServiceStatus();
-      state = state.copyWith(
-        serviceStatus: svcStatus,
-        isManagingService: false,
-      );
+      await refreshServiceStatus();
+      state = state.copyWith(isManagingService: false);
     } catch (_) {
       state = state.copyWith(isManagingService: false);
     }
@@ -1066,7 +1277,7 @@ class TrosController extends Notifier<TrosAppState> {
     AppSettings settings, {
     List<String>? preferredSpreadIds,
   }) async {
-    if (_exitingForUpdate) return;
+    if (_exitingForUpdate || !state.connectionAllowed) return;
     _stopAutoSelectLoop();
     final pool = _resolveAutoSelectPool(
       profile,
@@ -1426,6 +1637,10 @@ class TrosController extends Notifier<TrosAppState> {
       return;
     }
 
+    if (!state.connectionAllowed) {
+      if (state.setupGate == SetupGate.skipped) openSetup();
+      return;
+    }
     final profile = state.selectedProfile;
     if (profile == null) {
       _appendLog(
@@ -1436,6 +1651,12 @@ class TrosController extends Notifier<TrosAppState> {
       return;
     }
 
+    // A profile may have been imported, or TUN enabled, after a minimal
+    // manual installation. Guide the user back before starting a core.
+    if (Platform.isWindows && !state.setupPlan.ready) {
+      openSetup();
+      return;
+    }
     await _connectWithProfile(profile, state.settings);
   }
 
@@ -1515,6 +1736,31 @@ class TrosController extends Notifier<TrosAppState> {
     final prevKsLan = prev.killSwitchAllowLan;
     final prevCrash = prev.localCrashReports;
     final prevVerboseLogs = prev.verboseCoreLogs;
+    if (Platform.isWindows &&
+        (next.autoStart != prevAutoStart ||
+            (next.autoStart &&
+                next.startMinimized != prevStartMinimized &&
+                WindowsAutostart.canManage))) {
+      final saved = WindowsAutostart.setEnabled(
+        next.autoStart,
+        minimized: next.startMinimized,
+      );
+      if (!saved) {
+        _appendLog('WINDOWS', LogLevel.warn, 'Не удалось изменить автозапуск tros.');
+        next = next.copyWith(
+          autoStart: prevAutoStart,
+          startMinimized: prevStartMinimized,
+        );
+      } else if (next.autoStart != prevAutoStart) {
+        _appendLog(
+          'WINDOWS',
+          LogLevel.info,
+          next.autoStart
+              ? 'Автозапуск с Windows включён (HKCU\\...\\Run${next.startMinimized ? ', свёрнуто' : ''}).'
+              : 'Автозапуск с Windows отключён.',
+        );
+      }
+    }
     state = state.copyWith(settings: next);
     await _storage.saveSettings(next);
 
@@ -1540,24 +1786,6 @@ class TrosController extends Notifier<TrosAppState> {
             ? 'Подробные логи (Debug) включены: ядра будут писать info + access логи.$reconnectNote'
             : 'Подробные логи (Debug) выключены: активен тихий режим (только предупреждения и ошибки ядер).$reconnectNote',
       );
-    }
-
-    if (Platform.isWindows &&
-        (next.autoStart != prevAutoStart ||
-            (next.autoStart && next.startMinimized != prevStartMinimized))) {
-      await WindowsAutostart.setEnabled(
-        next.autoStart,
-        minimized: next.startMinimized,
-      );
-      if (next.autoStart != prevAutoStart) {
-        _appendLog(
-          'WINDOWS',
-          LogLevel.info,
-          next.autoStart
-              ? 'Автозапуск с Windows включён (HKCU\\...\\Run${next.startMinimized ? ', свёрнуто' : ''}).'
-              : 'Автозапуск с Windows отключён.',
-        );
-      }
     }
 
     final prevFwActive = prevKillSwitch && prevFwBlock;

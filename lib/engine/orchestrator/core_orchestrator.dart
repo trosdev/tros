@@ -285,7 +285,7 @@ class CoreOrchestrator {
     });
   }
 
-  Future<void> initialize() async {
+  Future<void> initialize({TrosServiceStatus? startupService}) async {
     try {
       final prefs = await SharedPreferences.getInstance();
       final wasDirty = prefs.getBool(_dirtyProxyKey) ?? false;
@@ -305,7 +305,7 @@ class CoreOrchestrator {
     // cleanly stop the orphaned core now so the first Connect never hits WinTUN races.
     if (Platform.isWindows) {
       try {
-        final health = await _serviceClient.checkHealth();
+        final health = startupService ?? await _serviceClient.checkHealth();
         if (health.reachable && health.running) {
           _log(
             'RECOVERY',
@@ -363,32 +363,16 @@ class CoreOrchestrator {
   }
 
   Future<String?> findServiceBinaryPath() async {
-    final dirs = <String>[
-      ...(await _coreSearchDirectories()),
-      if (Platform.isWindows) p.dirname(trustedServiceBinaryPath()),
-    ];
-    String? newestPath;
-    DateTime? newestMtime;
-    for (final dir in dirs) {
-      final candidate = p.join(dir, 'tros-service.exe');
-      final file = File(candidate);
-      if (!file.existsSync()) continue;
-      try {
-        final mtime = file.statSync().modified;
-        if (newestPath == null ||
-            newestMtime == null ||
-            mtime.isAfter(newestMtime)) {
-          newestPath = candidate;
-          newestMtime = mtime;
-        }
-      } catch (_) {
-        newestPath ??= candidate;
-      }
+    // This file may be elevated. Never pick a newer file from AppData or
+    // the current working directory over the one shipped with the client.
+    final bundled = p.join(p.dirname(Platform.resolvedExecutable), 'cores', 'tros-service.exe');
+    for (final candidate in [bundled, trustedServiceBinaryPath()]) {
+      if (await File(candidate).exists()) return candidate;
     }
-    return newestPath;
+    return null;
   }
 
-  Future<bool> installWindowsService() async {
+  Future<bool> installWindowsService({bool startOnly = false}) async {
     final exe = await findServiceBinaryPath();
     if (exe == null) {
       _log('SERVICE', LogLevel.error, 'Бинарник tros-service.exe не найден.');
@@ -396,14 +380,16 @@ class CoreOrchestrator {
     }
     // P0.1: Always stage tros-service.exe inside admin-protected ProgramData\tros\service,
     // NEVER inside user-writable %APPDATA%.
-    final targetExe = trustedServiceBinaryPath();
     _log('SERVICE', LogLevel.info, 'Запрос UAC для установки/обновления TrosVpnService...');
     final ok = await WindowsServiceClient.installServiceWithUac(
       exe,
-      targetPath: targetExe,
+      startOnly: startOnly,
     );
-    await Future<void>.delayed(const Duration(milliseconds: 700));
-    final status = await checkServiceStatus();
+    var status = await checkServiceStatus();
+    for (var i = 0; ok && !status.reachable && i < 8; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      status = await checkServiceStatus();
+    }
     if (status.reachable) {
       _log('SERVICE', LogLevel.info, 'Сервис TrosVpnService v${status.version} активен.');
     } else if (!ok) {
@@ -775,10 +761,16 @@ class CoreOrchestrator {
       ),
     ];
 
-    final results = <CoreBinaryStatus>[];
-    for (final (type, fileNames) in specs) {
+    final results = await Future.wait(specs.map((spec) async {
+      final (type, fileNames) = spec;
       String? found;
+      if (type == VpnCoreType.amneziaWg && Platform.isWindows && customCoresDir == null) {
+        final system = p.join(Platform.environment['ProgramFiles'] ?? r'C:\Program Files',
+            'AmneziaWG', 'amneziawg.exe');
+        if (File(system).existsSync()) found = system;
+      }
       for (final dir in searchDirs) {
+        if (found != null) break;
         for (final name in fileNames) {
           final candidate = p.join(dir, name);
           if (File(candidate).existsSync()) {
@@ -811,15 +803,19 @@ class CoreOrchestrator {
         }
       }
 
-      results.add(
-        CoreBinaryStatus(
-          coreType: type,
-          expectedFileName: fileNames.first,
-          resolvedPath: found,
-          versionText: versionText,
-        ),
+      return CoreBinaryStatus(
+        coreType: type,
+        expectedFileName: fileNames.first,
+        resolvedPath: found,
+        versionText: versionText,
+        readyForService: !Platform.isWindows || (found != null &&
+            isPathTrustedForService(found, type) &&
+            (type != VpnCoreType.mihomo ||
+                File(p.join(p.dirname(found), 'wintun.dll')).existsSync()) &&
+            (type != VpnCoreType.amneziaWg ||
+                p.basename(found).toLowerCase() == 'amneziawg.exe')),
       );
-    }
+    }));
     _cachedBinaries = results;
     return results;
   }

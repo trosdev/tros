@@ -1,13 +1,13 @@
 ; tros — Windows x64 Installer
-; Inno Setup 6.3+
+; Inno Setup 6.4+ (StringSplit)
 ; Save this file as UTF-8.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0-beta"
+  #define MyAppVersion "0.2.1-beta"
 #endif
 
 #ifndef MyFileVersion
-  #define MyFileVersion "0.2.0.2"
+  #define MyFileVersion "0.2.1.3"
 #endif
 
 #define MyAppName "tros"
@@ -107,11 +107,19 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{a
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\app_icon.ico"; Tasks: desktopicon
 
 [Run]
+; Repair HKCU in the original user's context even if the GUI launch is skipped.
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--repair-autostart"; WorkingDir: "{app}"; Flags: waituntilterminated runasoriginaluser; Check: not IsAppUpdate; BeforeInstall: PrepareToLaunch
 ; Launch the client under the original user's account.
-Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: not IsAppUpdate
+Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Parameters: "{code:ResumeParameters}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: not IsAppUpdate
 Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Parameters: "{code:ResumeParameters}"; Flags: nowait runasoriginaluser; Check: IsAppUpdate; BeforeInstall: PrepareToLaunch
 
 [CustomMessages]
+english.TrosVersion=Could not verify the installed version or folder. Check the existing tros installation before continuing.
+russian.TrosVersion=Не удалось проверить версию или папку установленного клиента. Проверьте текущую установку tros.
+english.TrosDowngrade=Installed version %1 is newer than %2. Setup will leave the current installation unchanged.
+russian.TrosDowngrade=Установленная версия %1 новее %2. Установщик оставит текущую версию без изменений.
+english.TrosFolder=To update tros, use the existing installation folder %1.
+russian.TrosFolder=Для обновления выберите текущую папку установки tros %1.
 english.TrosClose=Quit tros from the system tray and try again.
 russian.TrosClose=Завершите работу tros через значок в трее и повторите попытку.
 english.TrosServiceStop=Could not safely stop the tros service. Installation was cancelled.
@@ -139,7 +147,7 @@ type
   end;
 
 var
-  ClientExited, InstallComplete, RestartService: Boolean;
+  ExistingInstall, ClientExited, InstallComplete, RestartService: Boolean;
   ServiceHandle, ClientGuard: THandle;
 
 function AcquireClientMutex(Attributes: THandle; Owner: LongWord; Name: String): THandle;
@@ -170,10 +178,128 @@ begin
   Result := ExpandConstant('{param:TROSUPDATE|}') <> '';
 end;
 
+function NumericPart(const S: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to Length(S) do
+    if Pos(Copy(S, I, 1), '0123456789') = 0 then Exit;
+  Result := S <> '';
+end;
+
+function ValidParts(Parts: TArrayOfString; Core, Metadata: Boolean): Boolean;
+var
+  I, J: Integer;
+  S: String;
+begin
+  Result := False;
+  if GetArrayLength(Parts) = 0 then Exit;
+  if Core and (GetArrayLength(Parts) <> 3) then Exit;
+  for I := 0 to GetArrayLength(Parts) - 1 do begin
+    S := Parts[I];
+    if S = '' then Exit;
+    if NumericPart(S) then begin
+      if (not Metadata) and (Length(S) > 1) and (S[1] = '0') then Exit;
+    end else begin
+      if Core then Exit;
+      for J := 1 to Length(S) do
+        if Pos(Copy(S, J, 1), '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-') = 0 then Exit;
+    end;
+  end;
+  Result := True;
+end;
+
+{ Compare SemVer, not the four numeric Windows resource fields. A stable
+  version follows its prereleases. Build metadata never authorizes an update. }
+function ParseRelease(S: String; var Core, Pre: TArrayOfString): Boolean;
+var
+  P: Integer;
+begin
+  Result := False;
+  S := Trim(S);
+  if Copy(S, 1, 1) = 'v' then Delete(S, 1, 1);
+  if Length(S) > 100 then Exit;
+  P := Pos('+', S);
+  if P > 0 then begin
+    if not ValidParts(StringSplit(Copy(S, P + 1, Length(S)), ['.'], stAll), False, True) then Exit;
+    S := Copy(S, 1, P - 1);
+  end;
+  SetArrayLength(Pre, 0);
+  P := Pos('-', S);
+  if P > 0 then begin
+    Pre := StringSplit(Copy(S, P + 1, Length(S)), ['.'], stAll);
+    if not ValidParts(Pre, False, False) then Exit;
+    S := Copy(S, 1, P - 1);
+  end;
+  Core := StringSplit(S, ['.'], stAll);
+  Result := ValidParts(Core, True, False);
+end;
+
+function CompareParts(A, B: TArrayOfString): Integer;
+var
+  I: Integer;
+  X, Y: String;
+begin
+  for I := 0 to GetArrayLength(A) - 1 do begin
+    if I >= GetArrayLength(B) then Break;
+    X := A[I];
+    Y := B[I];
+    if NumericPart(X) <> NumericPart(Y) then begin
+      if NumericPart(X) then Result := -1 else Result := 1;
+      Exit;
+    end;
+    if NumericPart(X) and (Length(X) <> Length(Y)) then begin
+      Result := Length(X) - Length(Y);
+      Exit;
+    end;
+    Result := CompareStr(X, Y);
+    if Result <> 0 then Exit;
+  end;
+  Result := GetArrayLength(A) - GetArrayLength(B);
+end;
+
+function CheckUpgrade: String;
+var
+  Previous, Location: String;
+  OldCore, OldPre, NewCore, NewPre: TArrayOfString;
+  Order: Integer;
+begin
+  Result := CustomMessage('TrosVersion');
+  if not ParseRelease('{#MyAppVersion}', NewCore, NewPre) then Exit;
+  ExistingInstall := RegKeyExists(HKLM64, UninstallKey);
+  if not ExistingInstall then begin
+    if not IsAppUpdate then Result := '';
+    Exit;
+  end;
+  if not RegQueryStringValue(HKLM64, UninstallKey, 'InstallLocation', Location) then Exit;
+  if Trim(Location) = '' then Exit;
+  if CompareText(AddBackslash(Location), AddBackslash(ExpandConstant('{app}'))) <> 0 then begin
+    Result := FmtMessage(CustomMessage('TrosFolder'), [Location]);
+    Exit;
+  end;
+  if not RegQueryStringValue(HKLM64, UninstallKey, 'DisplayVersion', Previous) then Exit;
+  if not ParseRelease(Previous, OldCore, OldPre) then Exit;
+  Order := CompareParts(NewCore, OldCore);
+  if Order = 0 then begin
+    if GetArrayLength(NewPre) = 0 then Order := GetArrayLength(OldPre)
+    else if GetArrayLength(OldPre) = 0 then Order := -1
+    else Order := CompareParts(NewPre, OldPre);
+  end;
+  if Order < 0 then
+    Result := FmtMessage(CustomMessage('TrosDowngrade'), [Previous, '{#MyAppVersion}'])
+  else if (Order > 0) or (not IsAppUpdate) then
+    Result := ''; { Allow manual repair of the same version only. }
+end;
+
 function ResumeParameters(Param: String): String;
 begin
+  Result := '';
+  if not ExistingInstall then Exit;
   Result := '--after-update';
-  if (not RestartService) and (ExpandConstant('{param:TROSRESUME|}') = '1') then
+  if RestartService then
+    Result := Result + ' --service-start-failed'
+  else if IsAppUpdate and (ExpandConstant('{param:TROSRESUME|}') = '1') then
     Result := Result + ' --resume-session';
 end;
 
@@ -297,6 +423,9 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
+  { Refuse a downgrade before asking the running client or service to stop. }
+  Result := CheckUpgrade;
+  if Result <> '' then Exit;
   Result := CustomMessage('TrosClose');
   if IsAppUpdate and (not ClientExited) then begin
     ClientExited := RequestClientExit;

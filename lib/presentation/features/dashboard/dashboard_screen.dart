@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../app/l10n.dart';
 import '../../../app/providers.dart';
+import '../../../app/windows_setup.dart';
 import '../../../domain/models/app_settings.dart';
 import '../../../domain/models/auto_select_config.dart';
 import '../../../domain/models/chain_config.dart';
@@ -210,6 +211,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
   @override
   Widget build(BuildContext context) {
     final ctrl = ref.read(trosProvider.notifier);
+    final skipped = ref.watch(
+      trosProvider.select((s) => s.setupGate == SetupGate.skipped),
+    );
     final p = context.mono;
     final str = TrosStrings.of(context);
 
@@ -224,6 +228,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
       activeMode,
       connectedAt,
       errorMessage,
+      filtersActive,
       isTestingLatency,
       isAutoSelectProbing,
       isLivePoolActive,
@@ -243,6 +248,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
           s.runtime.activeMode,
           s.runtime.connectedAt,
           s.runtime.errorMessage,
+          s.serviceStatus.reachable && s.serviceStatus.killSwitch,
           s.isTestingLatency,
           s.runtime.isAutoSelectProbing,
           s.runtime.isLivePoolActive,
@@ -307,7 +313,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
         isTestingLatency || isAutoSelectProbing || _manualPingHolding;
     final runAutoOnPing = phase.isActive && isAutoMode && isLivePoolActive;
 
-    final blocked =
+    final showKillSwitchStatus =
         !runtimePhase.isActive &&
         !runtimePhase.isBusy &&
         settings.killSwitch &&
@@ -490,6 +496,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
           phase: phase,
           animate: uiVisible,
           hasProfile: selectedProfile != null,
+          setupRequired: skipped,
           requireHoldToStop: locked,
           onShortTapBlocked: _triggerHoldHint,
           onDyeComplete: widget.onDyeComplete,
@@ -498,7 +505,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
               _holdHintTimer?.cancel();
               setState(() => _showHoldHint = false);
             }
-            if (selectedProfile == null) {
+            if (skipped && !phase.isActive) {
+              ctrl.openSetup();
+            } else if (selectedProfile == null) {
               _openAddDropdown();
             } else if (phase.isActive) {
               unawaited(ctrl.toggleConnection());
@@ -570,7 +579,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
                               DecoratedBox(
                                 decoration: BoxDecoration(
                                   shape: BoxShape.circle,
-                                  color: blocked || phase == VpnPhase.error
+                                  color: showKillSwitchStatus || phase == VpnPhase.error
                                       ? p.statusRed
                                       : phase.isActive
                                       ? p.statusGreen
@@ -675,16 +684,36 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
           padding: EdgeInsets.symmetric(horizontal: edge),
           child: Column(
             children: [
-              if (blocked)
+              if (skipped)
                 _Notice(
-                  text: str.ksHomeBlockedBanner,
+                  info: true,
+                  text: str.isEn
+                      ? 'Finish setup to connect'
+                      : 'Подключение доступно после настройки',
                   action: MonoButton(
-                    label: str.ksTurnOffShort,
+                    label: str.isEn ? 'Finish setup' : 'Завершить настройку',
                     compact: true,
-                    onPressed: () => ctrl.updateSettings(
-                      settings.copyWith(killSwitch: false),
-                    ),
+                    onPressed: ctrl.openSetup,
                   ),
+                ),
+              if (showKillSwitchStatus)
+                _Notice(
+                  text: filtersActive
+                      ? str.ksHomeBlockedBanner
+                      : str.ksHomeUnconfirmed,
+                  action: filtersActive
+                      ? MonoButton(
+                          label: str.ksTurnOffShort,
+                          compact: true,
+                          onPressed: () => ctrl.updateSettings(
+                            settings.copyWith(killSwitch: false),
+                          ),
+                        )
+                      : MonoButton(
+                          label: str.secEngine,
+                          compact: true,
+                          onPressed: widget.onOpenSettings,
+                        ),
                 ),
               if (errorMessage != null) _Notice(text: errorMessage),
               Expanded(
@@ -725,9 +754,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
 }
 
 class _Notice extends StatelessWidget {
-  const _Notice({required this.text, this.action});
+  const _Notice({required this.text, this.action, this.info = false});
   final String text;
   final Widget? action;
+  final bool info;
   @override
   Widget build(BuildContext context) {
     final p = context.mono;
@@ -741,7 +771,8 @@ class _Notice extends StatelessWidget {
       ),
       child: Row(
         children: [
-          Icon(Icons.error_outline_rounded, color: p.statusRed, size: 18),
+          Icon(info ? Icons.info_outline_rounded : Icons.error_outline_rounded,
+              color: info ? p.fgMuted : p.statusRed, size: 18),
           const SizedBox(width: 8),
           Expanded(
             child: Tooltip(

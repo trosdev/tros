@@ -9,15 +9,22 @@ import 'package:window_manager/window_manager.dart';
 import 'app/app_updates.dart';
 import 'app/l10n.dart';
 import 'app/providers.dart';
+import 'app/windows_setup.dart';
 import 'data/services/local_crash_logger.dart';
 import 'data/storage/tros_storage.dart';
 import 'domain/models/app_settings.dart';
+import 'engine/platform/windows/windows_autostart.dart';
 import 'engine/platform/windows/windows_tray_service.dart';
 import 'presentation/shell/tros_shell.dart';
 import 'presentation/theme/tros_theme.dart';
 import 'presentation/widgets/mono_components.dart';
 
 Future<void> main(List<String> args) async {
+  // Setup runs this as the original user even if they skip the GUI launch.
+  // Avoid initializing the tunnel, tray, preferences and background jobs.
+  if (Platform.isWindows && args.contains('--repair-autostart')) {
+    exit(WindowsAutostart.repair() ? 0 : 1);
+  }
   WidgetsFlutterBinding.ensureInitialized();
 
   final initialSettings = await TrosStorage().loadSettings();
@@ -40,12 +47,18 @@ Future<void> main(List<String> args) async {
   };
 
   final afterUpdate = Platform.isWindows && args.contains('--after-update');
+  final serviceFailed = afterUpdate && args.contains('--service-start-failed');
   final startMinimized = !afterUpdate &&
       (args.contains('--minimized') || initialSettings.startMinimized);
   runApp(ProviderScope(
     overrides: [
+      // Older clients omit --resume-session after a manual disconnect.
+      // Leave the user's normal auto-connect policy in effect in that case.
       if (afterUpdate)
-        resumeAfterUpdateProvider.overrideWithValue(args.contains('--resume-session')),
+        resumeAfterUpdateProvider.overrideWithValue(
+          !serviceFailed &&
+              (args.contains('--resume-session') || initialSettings.autoConnect),
+        ),
       if (afterUpdate && args.contains('--update-failed'))
         updateRolledBackProvider.overrideWithValue(true),
     ],
@@ -89,6 +102,11 @@ class _TrosAppState extends ConsumerState<TrosApp> with WidgetsBindingObserver {
         onToggleConnect: () async {
           if (_quitting || _installing) return;
           final st = ref.read(trosProvider);
+          if (!st.connectionAllowed && !st.runtime.phase.isActive) {
+            ref.read(trosProvider.notifier).openSetup();
+            _showMainWindow();
+            return;
+          }
           final holdLocked = st.runtime.phase.isActive &&
               st.settings.killSwitch &&
               st.settings.killSwitchHoldToStop;
@@ -123,7 +141,8 @@ class _TrosAppState extends ConsumerState<TrosApp> with WidgetsBindingObserver {
 
           _windowListenerId = window.addListener(_onWindowEvent);
 
-          if (widget.startMinimized) {
+          if (widget.startMinimized &&
+              ref.read(trosProvider).setupGate == SetupGate.ready) {
             window.hide();
           } else {
             window.focus();
@@ -304,6 +323,10 @@ class _TrosAppState extends ConsumerState<TrosApp> with WidgetsBindingObserver {
 
   Future<void> _gracefulQuit() async {
     if (_quitting || _installing) return;
+    if (ref.read(trosProvider).settingUp) {
+      _showMainWindow();
+      return;
+    }
     _quitting = true;
     try {
       await ref
@@ -344,6 +367,17 @@ class _TrosAppState extends ConsumerState<TrosApp> with WidgetsBindingObserver {
     final installing = Platform.isWindows &&
         ref.watch(appUpdatesProvider.select((s) => s.installing));
     if (Platform.isWindows) {
+      // Start minimized only when no setup decision is waiting for the user.
+      ref.listen(trosProvider.select((s) => s.setupGate), (_, gate) {
+        if (gate == SetupGate.choose || gate == SetupGate.scanFailed) {
+          // A hidden window might never get a frame until it is restored.
+          scheduleMicrotask(() {
+            if (mounted && !_quitting && _window?.isVisible == false) {
+              _showMainWindow();
+            }
+          });
+        }
+      });
       ref.listen(appUpdatesProvider.select((s) => s.phase), (_, phase) {
         if (phase == UpdatePhase.exiting) _finishExit();
       });

@@ -243,7 +243,7 @@ $recentLogs
   }
 }
 
-enum _Choice { check, download, install, openPage }
+enum _Choice { check, download, install, installHeld, openPage }
 
 class _AppUpdateRow extends ConsumerWidget {
   const _AppUpdateRow();
@@ -268,11 +268,11 @@ class _AppUpdateRow extends ConsumerWidget {
         ? 'Cannot save the installer. Check free disk space.'
         : 'Не удалось сохранить установщик. Проверьте место на диске.',
     UpdateIssue.busy => en
-        ? 'Wait for the current operation to finish and try again.'
-        : 'Дождитесь завершения текущей операции и повторите попытку.',
+        ? 'The session changed or tros is busy. Check your connection and try again.'
+        : 'Сеанс изменился или tros занят. Проверьте подключение и повторите попытку.',
     UpdateIssue.holdToStop => en
-        ? 'Hold the disconnect button on Home first. The update is ready.'
-        : 'Сначала отключитесь удержанием кнопки на главной. Обновление готово.',
+        ? 'Hold the install button for 1.5 seconds to confirm disconnection.'
+        : 'Удерживайте кнопку установки 1,5 секунды, чтобы подтвердить отключение.',
     UpdateIssue.elevated => en
         ? 'Restart tros without administrator privileges to install.'
         : 'Для установки запустите tros без прав администратора.',
@@ -340,17 +340,29 @@ class _AppUpdateRow extends ConsumerWidget {
       body = en
           ? 'Portable copy. Download the ZIP from GitHub, quit tros and extract it to a new folder.'
           : 'Портативная копия. Скачайте ZIP с GitHub, завершите работу tros и распакуйте архив в новую папку.';
-    } else if (ready && hold) {
-      body = _message(UpdateIssue.holdToStop, en);
     } else if (ready) {
-      body = en
-          ? 'After Windows approval, tros will close the tunnel and pause Kill Switch. Traffic may go directly until protection resumes. After restarting, tros will try to restore your previous session.'
-          : 'После подтверждения в Windows tros закроет туннель и приостановит Kill Switch. До восстановления защиты трафик может идти напрямую. После перезапуска tros попытается восстановить сеанс.';
+      final warning = app.settings.killSwitch || app.serviceStatus.killSwitch
+          ? (en
+              ? 'After Windows approval, tros will pause Kill Switch. Traffic may go directly until protection resumes.'
+              : 'После подтверждения в Windows tros приостановит Kill Switch. До восстановления защиты трафик может идти напрямую.')
+          : (en
+              ? 'After Windows approval, tros will restart to install the update. Traffic may go directly during installation.'
+              : 'После подтверждения в Windows tros перезапустится для установки обновления. Во время установки трафик может идти напрямую.');
+      final restart = app.runtime.phase.isActive || app.settings.autoConnect
+          ? (en ? 'After restarting, tros will try to reconnect.'
+              : 'После перезапуска tros попробует подключиться снова.')
+          : (en ? 'After restarting, connect manually.'
+              : 'После перезапуска подключитесь вручную.');
+      body = [
+        '$warning $restart',
+        if (hold) _message(UpdateIssue.holdToStop, en),
+      ].join('\n\n');
     } else {
       body = en
           ? 'Download the Windows x64 installer ($size MiB)? We’ll verify its signature and ask before restarting.'
           : 'Скачать установщик для Windows x64 ($size МиБ)? Проверим подпись и запросим подтверждение перед перезапуском.';
     }
+    var showHoldHint = false;
     final choice = await showDialog<_Choice>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -372,7 +384,28 @@ class _AppUpdateRow extends ConsumerWidget {
             label: en ? 'Later' : 'Позже',
             onPressed: () => Navigator.pop(ctx),
           ),
-          if (portable || !ready || !hold)
+          if (!portable && ready && hold)
+            StatefulBuilder(
+              builder: (context, refresh) => ConnectionControl(
+                phase: app.runtime.phase,
+                animate: true,
+                hasProfile: true,
+                requireHoldToStop: true,
+                holdLabel: showHoldHint
+                    ? TrosStrings.of(context).holdToStopAction
+                    : (en ? 'Hold to install' : 'Удерживать для установки'),
+                holdHint: _message(UpdateIssue.holdToStop, en),
+                holdIcon: Icons.download_rounded,
+                onShortTapBlocked: () => refresh(() => showHoldHint = true),
+                onTap: () {
+                  if (ModalRoute.of(ctx)?.isCurrent == true) {
+                    Navigator.pop(ctx, _Choice.installHeld);
+                  }
+                },
+                builder: (command, _) => command,
+              ),
+            )
+          else
             MonoButton(
               primary: true,
               compact: true,
@@ -400,7 +433,12 @@ class _AppUpdateRow extends ConsumerWidget {
           await _showOffer(context, ref, offer, ready: true);
         }
       case _Choice.install:
-        await updates.install(offer);
+      case _Choice.installHeld:
+        await updates.install(
+          offer,
+          approved: app,
+          holdConfirmed: choice == _Choice.installHeld,
+        );
     }
   }
 }

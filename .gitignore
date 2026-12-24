@@ -9,6 +9,13 @@
 .buildlog/
 .history
 .svn/
+.vs/
+.vscode/
+node_modules/
+__pycache__/
+*.tmp
+*.bak
+*.orig
 .swiftpm/
 migrate_working_dir/
 
@@ -18,20 +25,73 @@ migrate_working_dir/
 *.iws
 .idea/
 
-# The .vscode folder contains launch configuration and tasks you configure in
-# VS Code which you may wish to be included in version control, so this line
-# is commented out by default.
-#.vscode/
-
 # Flutter/Dart/Pub related
 **/doc/api/
 **/ios/Flutter/.last_build_id
 .dart_tool/
+.packages
+.flutter-plugins
 .flutter-plugins-dependencies
 .pub-cache/
 .pub/
-/build/
-/coverage/
+build/
+/dist/
+/out/
+coverage/
+pubspec_overrides.yaml
+*.dill
+*.snapshot
+*.junit.xml
+*.lcov
+*.profraw
+*.profdata
+*.test
+*.prof
+*.trace
+coverage.out
+coverage.html
+test-results/
+TestResults/
+test/**/failures/
+test/**/.test_coverage/
+/test_output/
+/flutter_*.png
+/flutter_*.zip
+
+# Local Windows builds, Go binaries and Inno Setup packages
+/windows/installer/Output/
+/windows/out/
+/windows/runner/Debug/
+/windows/runner/Release/
+/native/windows_service/tros-service
+/native/windows_service/windows_service
+.gocache/
+.gomodcache/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+install_manifest.txt
+*.exe
+*.dll
+*.pdb
+*.obj
+*.o
+*.ilk
+*.exp
+*.dmp
+*.msi
+*.msix
+*.msixbundle
+*.apk
+*.aab
+*.apks
+*.so
+*.lnk
+*.exe.sig
+*.exe.sha256
+*.zip.sha256
+tros-*-windows-*.zip
 
 # Symbolication related
 app.*.symbols
@@ -47,11 +107,18 @@ app.*.map.json
 # Widget Preview related
 .widget_preview/
 
-# Network engine binaries installed locally
-native/cores/*.exe
-native/cores/*.dll
-native/cores/sing-box
-native/cores/xray
+# Staged engines, downloads and local runtime data
+/native/cores/
+/cores/
+/runtime/
+/logs/
+/backups/
+/profiles.json
+/subscriptions.json
+/settings.json
+/rules.json
+*.part
+*.download
 
 # Local Windows shortcut and website source files
 /tros.lnk
@@ -61,6 +128,13 @@ native/cores/xray
 /assets/brand/tension.webp
 /assets/fonts/*.woff2
 
-# Local release signing key
+# Private configuration and local release signing material
+.env
+.env.*
+!.env.example
+*.key
+*.pfx
+*.p12
+*.pk8
 *.pk8.b64
 

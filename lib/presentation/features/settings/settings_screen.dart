@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../app/l10n.dart';
 import '../../../app/providers.dart';
+import '../../../app/windows_setup.dart';
 import '../../../data/services/device_identity_service.dart';
 import '../../../data/services/dns_probe_service.dart';
 import '../../../data/services/leak_check_service.dart';
@@ -20,6 +21,7 @@ import '../../../domain/models/server_profile.dart';
 import '../../../domain/models/tls_tricks_config.dart';
 import '../../../domain/models/vpn_core_type.dart';
 import '../../../engine/contracts/core_adapter.dart';
+import '../../../engine/platform/windows/windows_autostart.dart';
 import '../../../engine/platform/windows/windows_service_client.dart';
 import '../../theme/tros_theme.dart';
 import '../../widgets/mono_components.dart';
@@ -55,6 +57,27 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   _SettingsSection? _returnSection;
   final _routingHeaderCtrl = RoutingHeaderController();
   bool _showProxyPassword = false;
+
+  Future<void> _installService() async {
+    final issue = await ref.read(trosProvider.notifier).installWindowsService();
+    if (!mounted || issue == null || issue == SetupIssue.busy) return;
+    final str = TrosStrings.of(context);
+    final message = switch (issue) {
+      SetupIssue.permission => str.isEn
+          ? 'To install the service, choose Yes in the Windows administrator prompt.'
+          : 'Нужны права администратора. Выберите «Да» в окне Windows.',
+      SetupIssue.missingService => str.isEn
+          ? 'Restore cores/tros-service.exe from the tros installer.'
+          : 'Восстановите cores/tros-service.exe из установщика tros.',
+      _ => str.isEn ? 'Could not start the Windows service.' : 'Не удалось запустить службу Windows.',
+    };
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(message),
+      action: SnackBarAction(label: str.retryAction, onPressed: () {
+        if (mounted) unawaited(_installService());
+      }),
+    ));
+  }
 
   String _sectionTitle(TrosStrings str, _SettingsSection sec) => switch (sec) {
     _SettingsSection.general => str.secGeneral,
@@ -1681,6 +1704,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     required bool isTestingSpeed,
     required bool hasProfiles,
   }) {
+    final canManageStartup = !Platform.isWindows || WindowsAutostart.canManage;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1775,11 +1799,24 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         _SettingRow(
           icon: Icons.power_settings_new_rounded,
           title: str.genAutoStart,
-          trailing: MonoSwitch(
-            value: s.autoStart,
-            onChanged: (v) => ctrl.updateSettings(s.copyWith(autoStart: v)),
-          ),
+          enabled: canManageStartup,
+          subtitle: canManageStartup ? null : str.genAutoStartUnavailable,
+          trailing: canManageStartup
+              ? MonoSwitch(
+                  value: s.autoStart,
+                  onChanged: (v) => ctrl.updateSettings(s.copyWith(autoStart: v)),
+                )
+              : null,
           onTap: () => ctrl.updateSettings(s.copyWith(autoStart: !s.autoStart)),
+        ),
+        _SettingRow(
+          icon: Icons.bolt_rounded,
+          title: str.genAutoConnect,
+          trailing: MonoSwitch(
+            value: s.autoConnect,
+            onChanged: (v) => ctrl.updateSettings(s.copyWith(autoConnect: v)),
+          ),
+          onTap: () => ctrl.updateSettings(s.copyWith(autoConnect: !s.autoConnect)),
         ),
         // 7. Start minimized
         _SettingRow(
@@ -2803,7 +2840,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     compact: true,
                     primary: true,
                     loading: isManagingService,
-                    onPressed: () => ctrl.installWindowsService(),
+                    onPressed: _installService,
                   ),
                   const SizedBox(width: 8),
                 ],
@@ -3771,7 +3808,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         WindowsServiceClient.expectedServiceVersion,
                 compact: true,
                 loading: isManagingService,
-                onPressed: () => ctrl.installWindowsService(),
+                onPressed: _installService,
               ),
               if (serviceStatus.reachable) ...[
                 const SizedBox(width: 8),

@@ -11,8 +11,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // over local ports, system proxy snapshots, or JSON profile storage.
   HANDLE singleInstanceMutex = ::CreateMutexW(
       nullptr, TRUE, L"Local\\TrosVpnClientSingleInstanceMutex");
-  if (singleInstanceMutex != nullptr &&
-      ::GetLastError() == ERROR_ALREADY_EXISTS) {
+  // An elevated installer may hold the mutex without granting us access.
+  // Never start a second client while its files are being replaced.
+  if (singleInstanceMutex == nullptr) {
+    return EXIT_FAILURE;
+  }
+  if (::GetLastError() == ERROR_ALREADY_EXISTS) {
     HWND existing = ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", L"tros");
     if (existing != nullptr) {
       if (::IsIconic(existing)) {

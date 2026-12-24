@@ -197,25 +197,37 @@ class AppUpdates extends Notifier<UpdateState> {
     }
   }
 
-  void _requireIdle(TrosAppState s, bool resume) {
-    if (!s.initialized || s.isManagingService || s.downloadingCore != null ||
+  void _requireIdle(TrosAppState s, TrosAppState approved, bool holdConfirmed) {
+    // A tray action or an automatic switch can replace the session while
+    // the confirmation dialog or the Windows elevation prompt is open.
+    if (!s.initialized || s.settingUp || s.isManagingService || s.downloadingCore != null ||
         s.isUpdatingRuleSets || s.isUpdatingSubscription || s.runtime.phase.isBusy ||
-        s.runtime.phase.isActive != resume) {
+        s.runtime.phase != approved.runtime.phase ||
+        s.runtime.connectedAt != approved.runtime.connectedAt ||
+        s.runtime.activeProfileId != approved.runtime.activeProfileId ||
+        s.selectedProfileId != approved.selectedProfileId) {
       throw const UpdateFailure(UpdateIssue.busy);
     }
-    if (resume && s.settings.killSwitch && s.settings.killSwitchHoldToStop) {
+    if (s.runtime.phase.isActive && s.settings.killSwitch &&
+        s.settings.killSwitchHoldToStop && !holdConfirmed) {
       throw const UpdateFailure(UpdateIssue.holdToStop);
     }
   }
 
-  Future<void> install(UpdateOffer offer) async {
+  Future<void> install(
+    UpdateOffer offer, {
+    required TrosAppState approved,
+    required bool holdConfirmed,
+  }) async {
     final setup = _setup;
     if (state.busy || setup == null || setup.offer != offer) return;
-    final resume = ref.read(trosProvider).runtime.phase.isActive;
+    final resume = approved.runtime.phase.isActive;
+    void confirmSession() =>
+        _requireIdle(ref.read(trosProvider), approved, holdConfirmed);
     final controller = ref.read(trosProvider.notifier);
     state = UpdateState(phase: UpdatePhase.installing, offer: offer);
     try {
-      _requireIdle(ref.read(trosProvider), resume);
+      confirmSession();
       final prefs = await SharedPreferences.getInstance();
       await WindowsAppUpdate.launch(
         setup: setup,
@@ -223,9 +235,11 @@ class AppUpdates extends Notifier<UpdateState> {
         english: ref.read(trosProvider).settings.language == AppLanguage.en,
         verify: () => _service.verify(prefs, setup),
         shutdown: () async {
-          _requireIdle(ref.read(trosProvider), resume);
+          confirmSession();
           try {
-            await controller.prepareForUpdate();
+            await controller.prepareForUpdate(confirmSession: confirmSession);
+          } on UpdateFailure {
+            rethrow;
           } catch (_) {
             throw const UpdateFailure(UpdateIssue.shutdownFailed);
           }

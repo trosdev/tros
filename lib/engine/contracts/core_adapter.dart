@@ -56,12 +56,14 @@ class CoreBinaryStatus {
     required this.expectedFileName,
     this.resolvedPath,
     this.versionText,
+    this.readyForService = true,
   });
 
   final VpnCoreType coreType;
   final String expectedFileName;
   final String? resolvedPath;
   final String? versionText;
+  final bool readyForService;
 
   bool get isInstalled => resolvedPath != null;
 }

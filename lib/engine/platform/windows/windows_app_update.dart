@@ -18,15 +18,20 @@ class WindowsAppUpdate {
       r'\{D431B570-98EB-4C55-AC8E-6D72708C5309}_is1';
   static const _uuid = Uuid();
 
+  static String? get registeredDirectory {
+    if (!Platform.isWindows) return null;
+    final path = WindowsRegistryFfi.readString(
+      _uninstallKey, 'InstallLocation', machine: true,
+    );
+    return path == null || path.isEmpty ? null : p.normalize(path);
+  }
+
   static bool get installed {
     if (!Platform.isWindows) return false;
     try {
       final dir = p.dirname(Platform.resolvedExecutable);
-      final registered = WindowsRegistryFfi.readString(
-        _uninstallKey, 'InstallLocation', machine: true,
-      );
-      return registered != null && registered.isNotEmpty &&
-          p.equals(p.normalize(registered), dir) &&
+      final registered = registeredDirectory;
+      return registered != null && p.equals(registered, dir) &&
           File(p.join(dir, 'uninstall', 'unins000.exe')).existsSync();
     } catch (_) {
       return false;
@@ -68,7 +73,9 @@ class WindowsAppUpdate {
     try {
       final folder = await _folder();
       if (await FileSystemEntity.type(folder.path, followLinks: false) !=
-          FileSystemEntityType.directory) return;
+          FileSystemEntityType.directory) {
+        return;
+      }
       final pattern = RegExp(r'^tros-[0-9a-f-]{36}\.exe$');
       await for (final dir in folder.list(followLinks: false)) {
         if (dir is! Directory || !p.basename(dir.path).startsWith('setup-')) continue;

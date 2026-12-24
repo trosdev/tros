@@ -1,6 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:path/path.dart' as p;
+
+import 'windows_registry_ffi.dart';
+
 class TrosServiceStatus {
   const TrosServiceStatus({
     this.reachable = false,
@@ -188,13 +192,17 @@ class WindowsServiceClient {
           .timeout(const Duration(seconds: 2));
       final resp = await req.close().timeout(const Duration(seconds: 2));
       if (resp.statusCode != 200) {
-        await resp.drain<void>();
+        await resp.drain<void>().timeout(const Duration(seconds: 2));
         return const TrosServiceStatus();
       }
-      final body = await resp.transform(utf8.decoder).join();
-      return TrosServiceStatus.fromJson(
-        jsonDecode(body) as Map<String, dynamic>,
-      );
+      final body = await resp.transform(utf8.decoder).join()
+          .timeout(const Duration(seconds: 2));
+      final json = jsonDecode(body) as Map<String, dynamic>;
+      if (json['running'] is! bool || json['version'] is! String ||
+          json['elevated'] is! bool) {
+        return const TrosServiceStatus();
+      }
+      return TrosServiceStatus.fromJson(json);
     } catch (_) {
       return const TrosServiceStatus();
     }
@@ -357,25 +365,49 @@ class WindowsServiceClient {
     }
   }
 
-  /// Triggers a single UAC prompt to install (or upgrade) and start TrosVpnService.
+  static bool registeredAt(String trustedPath) {
+    if (!Platform.isWindows) return false;
+    final image = WindowsRegistryFfi.readString(
+      r'SYSTEM\CurrentControlSet\Services\TrosVpnService',
+      'ImagePath',
+      machine: true,
+    );
+    if (image == null || !File(trustedPath).existsSync()) return false;
+    return p.windows.equals(image.trim().replaceAll('"', ''), trustedPath);
+  }
+
+  /// Never elevate a command found on PATH. The service itself stages its
+  /// binary in ProgramData. Starting an existing service needs no reinstall.
   static Future<bool> installServiceWithUac(
     String serviceExePath, {
-    String? targetPath,
+    bool startOnly = false,
   }) async {
-    if (!Platform.isWindows || !File(serviceExePath).existsSync()) return false;
-    final escaped = serviceExePath.replaceAll("'", "''");
-    final argExpr = (targetPath != null &&
-            targetPath.isNotEmpty &&
-            targetPath.toLowerCase() != serviceExePath.toLowerCase())
-        ? "@('-target', '${targetPath.replaceAll("'", "''")}', 'install')"
-        : "'install'";
-    final res = await Process.run('powershell', [
-      '-NoProfile',
-      '-Command',
-      "\$p = Start-Process -FilePath '$escaped' -ArgumentList $argExpr -Verb RunAs -Wait -PassThru; "
-          'if (\$null -eq \$p) { exit 1 }; exit \$p.ExitCode',
-    ]);
-    return res.exitCode == 0;
+    if (!Platform.isWindows) return false;
+    final system = p.join(Platform.environment['SystemRoot']!, 'System32');
+    final file = startOnly ? p.join(system, 'sc.exe') : serviceExePath;
+    if (!File(file).existsSync()) return false;
+    final arguments = startOnly ? 'start TrosVpnService' : 'install';
+    final res = await Process.run(
+      p.join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      [
+        '-NoProfile', '-NonInteractive', '-Command',
+        // Process.Start preserves Win32Exception.NativeErrorCode even on
+        // localized Windows. Start-Process can turn it into a text-only error.
+        r'try { $s = New-Object System.Diagnostics.ProcessStartInfo; '
+            r'$s.FileName = $env:TROS_SERVICE_COMMAND; $s.Arguments = $env:TROS_SERVICE_ARGS; '
+            r"$s.UseShellExecute = $true; $s.Verb = 'runas'; $s.WindowStyle = 'Hidden'; "
+            r'$p = [System.Diagnostics.Process]::Start($s); '
+            r'if (!$p.WaitForExit(60000)) { exit 1460 }; exit $p.ExitCode } '
+            r'catch { $e = $_.Exception; while ($null -ne $e) { '
+            r'if ($e.NativeErrorCode -in 5,1223 -or ($e.HResult -band 65535) -in 5,1223) { exit 1223 }; '
+            r'$e = $e.InnerException }; exit 1 }',
+      ],
+      environment: {'TROS_SERVICE_COMMAND': file, 'TROS_SERVICE_ARGS': arguments},
+    ).timeout(const Duration(minutes: 2));
+    if (res.exitCode == 1223 || res.exitCode == 5) {
+      throw ProcessException(file, [arguments], 'Elevation declined', 1223);
+    }
+    return res.exitCode == 0 || (startOnly && res.exitCode == 1056);
   }
 
   /// Triggers a single UAC prompt to stop and remove TrosVpnService cleanly.
@@ -403,7 +435,7 @@ class WindowsServiceClient {
     req.headers.set('X-Tros-Token', _readToken());
     req.write(jsonEncode(body));
     final resp = await req.close().timeout(timeout);
-    final text = await resp.transform(utf8.decoder).join();
+    final text = await resp.transform(utf8.decoder).join().timeout(timeout);
     final decoded = text.isEmpty
         ? <String, dynamic>{}
         : (jsonDecode(text) as Map<String, dynamic>);

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
@@ -15,6 +16,8 @@ import 'package:tros/domain/models/routing_rule.dart';
 import 'package:tros/domain/models/server_profile.dart';
 import 'package:tros/domain/models/vpn_core_type.dart';
 import 'package:tros/domain/models/vpn_protocol.dart';
+import 'package:tros/engine/platform/windows/windows_service_client.dart';
+import 'package:tros/presentation/features/about/about_screen.dart';
 import 'package:tros/presentation/features/logs/logs_screen.dart';
 import 'package:tros/presentation/features/profiles/profiles_screen.dart';
 import 'package:tros/presentation/features/settings/settings_screen.dart';
@@ -22,6 +25,13 @@ import 'package:tros/presentation/shell/tros_shell.dart';
 import 'package:tros/presentation/theme/tros_theme.dart';
 import 'package:tros/presentation/widgets/mono_components.dart';
 import 'package:tros/presentation/widgets/profile_editor_dialog.dart';
+
+Finder _aboutVersion({bool english = false}) => find.descendant(
+  of: find.byType(AboutScreen),
+  matching: find.text(
+    TrosStrings.appVersion.replaceFirst('-beta', english ? ' beta' : ' бета'),
+  ),
+);
 
 class _FakeTrosController extends TrosController {
   @override
@@ -140,6 +150,12 @@ class _DelayedConnectController extends _FakeTrosController {
 }
 
 class _KillSwitchBlockedController extends TrosController {
+  void confirmFilters() {
+    state = state.copyWith(
+      serviceStatus: const TrosServiceStatus(reachable: true, killSwitch: true),
+    );
+  }
+
   @override
   TrosAppState build() => const TrosAppState(
     initialized: true,
@@ -390,7 +406,7 @@ void main() {
     // Ping pill is hidden when no profiles exist
     expect(find.text('Проверить пинг'), findsNothing);
     expect(find.text('Нет профилей — нажмите для добавления'), findsOneWidget);
-    expect(find.text('1.0.0'), findsOneWidget);
+    expect(find.text(TrosStrings.appVersion.replaceFirst('-beta', ' бета')), findsOneWidget);
 
     // The primary action opens the same import menu as the empty selector.
     expect(find.byIcon(Icons.add_rounded), findsNothing);
@@ -911,8 +927,11 @@ void main() {
       // 5. About screen
       await tester.tap(find.text('О программе').first);
       await tester.pump(const Duration(milliseconds: 200));
-      expect(find.text('Версия 1.0.0'), findsOneWidget);
-      expect(find.text('Проверить установленные ядра'), findsOneWidget);
+      expect(_aboutVersion(), findsOneWidget);
+      expect(
+        find.text(Platform.isWindows ? 'Проверить обновления' : 'Проверить установленные ядра'),
+        findsOneWidget,
+      );
     },
   );
 
@@ -963,7 +982,7 @@ void main() {
 
       await tester.tap(find.text('About').first);
       await tester.pumpAndSettle();
-      expect(find.text('Version 1.0.0'), findsOneWidget);
+      expect(_aboutVersion(english: true), findsOneWidget);
     },
   );
 
@@ -974,11 +993,12 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
 
-      // 1. Disconnected with Kill Switch ON -> blocked banner + Turn off button visible
+      // The setting alone is not evidence that the filters are active.
+      final blocked = _KillSwitchBlockedController();
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            trosProvider.overrideWith(_KillSwitchBlockedController.new),
+            trosProvider.overrideWith(() => blocked),
           ],
           child: MaterialApp(
             theme: TrosTheme.build(TrosThemePreference.inkBlack),
@@ -987,6 +1007,10 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      expect(find.text('Защита Kill Switch не подтверждена. Проверьте службу Windows.'), findsOneWidget);
+      expect(find.text('Выключить'), findsNothing);
+      blocked.confirmFilters();
+      await tester.pump();
       expect(
         find.text('Kill Switch блокирует доступ в интернет вне туннеля'),
         findsOneWidget,
@@ -1143,7 +1167,7 @@ void main() {
         expect(find.byTooltip('Добавить профиль'), findsNothing);
       }
       expect(find.text('tros'), findsNWidgets(2));
-      expect(find.text('Версия 1.0.0'), findsOneWidget);
+      expect(_aboutVersion(), findsOneWidget);
       expect(find.text('tros для Windows'), findsNothing);
       expect(find.byType(TrosBrandIcon), findsNWidgets(2));
       await tester.tap(find.text('Главная').first);

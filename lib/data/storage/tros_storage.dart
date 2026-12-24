@@ -25,12 +25,23 @@ class TrosStorage {
   static final Map<String, Future<void>> _writeQueues = <String, Future<void>>{};
 
   static const _settingsKey = 'tros_app_settings_v1';
+  static const _setupKey = 'tros.windows.components.v1';
   static const _settingsMigrationV2Key = 'tros_settings_migrated_v2';
   static const _settingsMigrationV3Key = 'tros_settings_migrated_v3';
   static const _settingsMigrationV4Key = 'tros_settings_migrated_v4';
   static const _settingsMigrationV5Key = 'tros_settings_migrated_v5';
   static const _selectedProfileKey = 'tros_selected_profile_v1';
   static const _initializedKey = 'tros_store_initialized_v1';
+
+  Future<List<String>?> loadSetupComponents() async =>
+      (await SharedPreferences.getInstance()).getStringList(_setupKey);
+
+  Future<void> saveSetupComponents(List<String> names) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!await prefs.setStringList(_setupKey, names)) {
+      throw StateError('Cannot save component selection');
+    }
+  }
 
   Future<Directory> _storeDir() async {
     final String dirPath;

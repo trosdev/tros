@@ -8,11 +8,13 @@ import 'package:window_manager/window_manager.dart';
 import '../../app/app_updates.dart';
 import '../../app/l10n.dart';
 import '../../app/providers.dart';
+import '../../app/windows_setup.dart';
 import '../features/about/about_screen.dart';
 import '../features/dashboard/dashboard_screen.dart';
 import '../features/logs/logs_screen.dart';
 import '../features/profiles/profiles_screen.dart';
 import '../features/settings/settings_screen.dart';
+import '../features/setup/windows_setup_screen.dart';
 import '../theme/tros_theme.dart';
 import '../widgets/mono_components.dart';
 
@@ -100,6 +102,12 @@ class _TrosShellState extends ConsumerState<TrosShell> {
   Widget build(BuildContext context) {
     final p = context.mono;
     final str = TrosStrings.of(context);
+    final setup = Platform.isWindows && ref.watch(trosProvider.select(
+      (s) => !s.initialized || s.setupGate == SetupGate.choose,
+    ));
+    ref.listen(trosProvider.select((s) => s.setupGate), (old, next) {
+      if (old == SetupGate.choose) _selectTab(0);
+    });
     final updateAvailable = Platform.isWindows &&
         ref.watch(appUpdatesProvider.select((s) => s.showBadge));
     final desktop = Platform.isWindows || Platform.isLinux || Platform.isMacOS;
@@ -134,15 +142,8 @@ class _TrosShellState extends ConsumerState<TrosShell> {
                           color: selected ? p.accentFg : p.fgMuted,
                           size: 20,
                         )
-                      : DecoratedBox(
-                          decoration: BoxDecoration(
-                            border: Border(
-                              bottom: BorderSide(
-                                color: selected ? p.accent : Colors.transparent,
-                                width: 2,
-                              ),
-                            ),
-                          ),
+                      : CustomPaint(
+                          foregroundPainter: selected ? _BrushStroke(p.accent) : null,
                           child: Padding(
                             padding: const EdgeInsets.symmetric(vertical: 8),
                             child: Text(
@@ -208,11 +209,14 @@ class _TrosShellState extends ConsumerState<TrosShell> {
                         Row(
                           children: [
                             SizedBox(width: edge),
-                            TrosAction(
-                              onTap: () => _selectTab(0),
-                              builder: (_, _) => const TrosWordmark(),
-                            ),
-                            if (!compact)
+                            if (setup)
+                              const TrosWordmark()
+                            else
+                              TrosAction(
+                                onTap: () => _selectTab(0),
+                                builder: (_, _) => const TrosWordmark(),
+                              ),
+                            if (!setup && !compact)
                               Expanded(
                                 child: Center(
                                   child: FittedBox(
@@ -233,9 +237,9 @@ class _TrosShellState extends ConsumerState<TrosShell> {
                       ],
                     ),
                   ),
-                if (_index != 0) Divider(color: p.border),
-                Expanded(child: _body()),
-                if (c.maxWidth >= 740)
+                if (!setup && _index != 0) Divider(color: p.border),
+                Expanded(child: setup ? const WindowsSetupScreen() : _body()),
+                if (!setup && c.maxWidth >= 740)
                   _StatusBar(
                     expanded: _traffic,
                     onToggle: () => setState(() => _traffic = !_traffic),
@@ -243,11 +247,45 @@ class _TrosShellState extends ConsumerState<TrosShell> {
               ],
             ),
           ),
-          bottomNavigationBar: compact ? SafeArea(child: nav) : null,
+          bottomNavigationBar: !setup && compact ? SafeArea(child: nav) : null,
         );
       },
     );
   }
+}
+
+// A single tapered mark. The two dry edges stay fine at any label width.
+class _BrushStroke extends CustomPainter {
+  const _BrushStroke(this.color);
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final paint = Paint()..color = color;
+    canvas.save();
+    canvas.translate(0, size.height - 2);
+    final stroke = Path()
+      ..moveTo(-1, .2)
+      ..cubicTo(w * .21, -2.4, w * .62, -3.4, w + 1, -2.3)
+      ..lineTo(w * .84, -1.3)
+      ..lineTo(w + 2, -.5)
+      ..quadraticBezierTo(w * .56, -.6, w * .14, 2.2)
+      ..lineTo(w * .23, 1)
+      ..lineTo(0, 2.3)
+      ..close()
+      ..moveTo(w * .32, 2.4)
+      ..quadraticBezierTo(w * .74, -.1, w, .7)
+      ..quadraticBezierTo(w * .67, 1.3, w * .32, 2.4)
+      ..moveTo(0, -1)
+      ..quadraticBezierTo(w * .12, -3, w * .59, -3.5)
+      ..quadraticBezierTo(w * .18, -2.6, 0, -1);
+    canvas.drawPath(stroke, paint);
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_BrushStroke oldDelegate) => oldDelegate.color != color;
 }
 
 class _CaptionButtons extends StatelessWidget {

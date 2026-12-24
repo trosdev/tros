@@ -5232,10 +5232,17 @@ rules:
           '#Test-Reality',
         )!;
 
-        await orch.connect(
-          profile: profile,
-          settings: const AppSettings(connectionMode: ConnectionMode.tun),
-          rules: const [],
+        // The fake service owns no real sockets. Probe ephemeral loopback
+        // ports so a running desktop client cannot mask the WinTUN retry.
+        final host = Zone.current;
+        await IOOverrides.runZoned(
+          () => orch.connect(
+            profile: profile,
+            settings: const AppSettings(connectionMode: ConnectionMode.tun),
+            rules: const [],
+          ),
+          serverSocketBind: (address, port, {backlog = 0, v6Only = false, shared = false}) =>
+              host.run(() => ServerSocket.bind(InternetAddress.loopbackIPv4, 0)),
         );
 
         expect(svc.startCalls, 2, reason: 'Attempt 1 hit WinTUN object-exists -> auto-retried');
