@@ -30,7 +30,7 @@ const (
 	ServiceName        = "TrosVpnService"
 	ServiceDisplayName = "tros Traffic Routing Service"
 	ServiceDescription = "Manages routing engines, network tunnels and Kill Switch filters for the tros network client on Windows."
-	ServiceVersion     = "1.5.0"
+	ServiceVersion     = "1.5.1"
 	DefaultPort        = 20899
 )
 
@@ -153,7 +153,9 @@ func buildMux(manager *CoreManager, ks *KillSwitch, installer *CoreInstaller, to
 		if err != nil {
 			manager.AddLog("INSTALLER", "Ошибка установки доверенного ядра: "+err.Error())
 			code := http.StatusInternalServerError
-			if errors.Is(err, ErrForbiddenRequest) {
+			if errors.Is(err, context.DeadlineExceeded) {
+				code = http.StatusGatewayTimeout
+			} else if errors.Is(err, ErrForbiddenRequest) {
 				code = http.StatusForbidden
 			}
 			writeJSON(w, code, map[string]string{"error": err.Error()})

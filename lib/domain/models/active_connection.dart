@@ -34,10 +34,11 @@ class ActiveConnection {
 
   factory ActiveConnection.fromClashJson(Map<String, dynamic> json) {
     final meta = (json['metadata'] as Map<String, dynamic>?) ?? const {};
-    final chains = (json['chains'] as List<dynamic>?)
-            ?.map((e) => e.toString())
-            .toList() ??
-        const [];
+    final chains = json['chains'];
+    final outbound = chains is List && chains.isNotEmpty && chains.first is String
+        ? (chains.first as String).trim()
+        : '';
+    final network = meta['network']?.toString().trim() ?? '';
     final ruleStr = [
       if ((json['rule'] ?? '').toString().isNotEmpty) json['rule'].toString(),
       if ((json['rulePayload'] ?? '').toString().isNotEmpty)
@@ -49,9 +50,9 @@ class ActiveConnection {
       host: meta['host']?.toString() ?? '',
       destinationIp: meta['destinationIP']?.toString() ?? '',
       destinationPort: meta['destinationPort']?.toString() ?? '',
-      network: (meta['network']?.toString() ?? 'tcp').toUpperCase(),
-      outbound: chains.isNotEmpty ? chains.first : 'proxy',
-      rule: ruleStr.isEmpty ? 'MATCH' : ruleStr,
+      network: network.isEmpty ? '—' : network.toUpperCase(),
+      outbound: outbound.isEmpty ? '—' : outbound,
+      rule: ruleStr.isEmpty ? '—' : ruleStr,
       processName: meta['process']?.toString() ??
           meta['processPath']?.toString() ??
           '',

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -11,8 +12,11 @@ import 'package:tros/app/windows_setup.dart';
 import 'package:tros/data/storage/tros_storage.dart';
 import 'package:tros/domain/models/app_settings.dart';
 import 'package:tros/domain/models/core_selection_engine.dart';
+import 'package:tros/domain/models/server_profile.dart';
 import 'package:tros/domain/models/vpn_core_type.dart';
+import 'package:tros/domain/models/vpn_protocol.dart';
 import 'package:tros/engine/contracts/core_adapter.dart';
+import 'package:tros/engine/orchestrator/core_orchestrator.dart';
 import 'package:tros/engine/platform/windows/windows_service_client.dart';
 import 'package:tros/presentation/features/setup/windows_setup_screen.dart';
 import 'package:tros/presentation/shell/tros_shell.dart';
@@ -31,6 +35,9 @@ class _Controller extends TrosController {
   final bool tun;
   final attempts = <Set<SetupPart>>[];
   final downloads = <VpnCoreType>[];
+  final blocked = Completer<SetupIssue>();
+  bool stallMihomo = false;
+  bool failMihomo = false;
   final serviceRequests = <bool>[];
   TrosAppState get snapshot => state;
 
@@ -77,11 +84,20 @@ class _Controller extends TrosController {
   }
 
   @override
-  Future<String?> downloadOrUpdateCore(
+  Future<SetupIssue?> downloadOrUpdateCore(
     VpnCoreType coreType, {
     bool refresh = true,
   }) async {
     downloads.add(coreType);
+    if (coreType == VpnCoreType.mihomo && failMihomo) {
+      return SetupIssue.download;
+    }
+    if (coreType == VpnCoreType.mihomo && stallMihomo) {
+      state = state.copyWith(downloadingCore: coreType);
+      final result = await blocked.future;
+      state = state.copyWith(clearDownloadingCore: true);
+      return result;
+    }
     state = state.copyWith(
       coreBinaries: [
         ...state.coreBinaries,
@@ -97,6 +113,22 @@ class _Controller extends TrosController {
   }
 
   void markStopped() => state = state.copyWith(serviceRegistered: true);
+  @override
+  void cancelCoreDownload() => blocked.complete(SetupIssue.cancelled);
+
+  void setProfile(VpnCoreType type) => state = state.copyWith(
+    profiles: [
+      ServerProfile(
+        id: 'test',
+        name: 'Test',
+        address: 'example.com',
+        port: 443,
+        protocol: VpnProtocol.raw,
+        rawCoreType: type,
+        createdAt: DateTime(2026),
+      ),
+    ],
+  );
 }
 
 Widget _app(_Controller ctrl, {bool english = false, bool dark = false}) =>
@@ -146,30 +178,32 @@ void main() {
   const mihomo = SetupPart.mihomo;
   const awg = SetupPart.amnezia;
 
-  test(
-    'every launch checks actual files, including a remembered manual set',
-    () {
-      final plan = WindowsSetupPlan(installed: {sing}, tun: false);
-      expect(plan.needsSetup(null, restoring: false), isTrue);
-      expect(plan.needsSetup({sing}, restoring: false), isFalse);
-      expect(plan.needsSetup({xray}, restoring: false), isTrue);
-      expect(plan.needsSetup(null, restoring: true), isFalse);
-      expect(
-        WindowsSetupPlan(
-          installed: {},
-          tun: false,
-        ).needsSetup({sing}, restoring: true),
-        isTrue,
-      );
-      expect(
-        WindowsSetupPlan(
-          installed: plan.automatic,
-          tun: false,
-        ).needsSetup(null, restoring: false),
-        isFalse,
-      );
-    },
-  );
+  test('startup only needs compatible components, never the old bundle', () {
+    final fresh = WindowsSetupPlan(installed: {}, tun: true);
+    expect(fresh.ready, isFalse);
+    expect(fresh.automatic, {service, sing, xray});
+    expect(WindowsSetupPlan(installed: {sing}, tun: false).ready, isTrue);
+    final existing = WindowsSetupPlan(
+      installed: {service, sing, xray},
+      tun: true,
+      resolution: const CoreResolution(
+        primaryCore: VpnCoreType.xray,
+        reason: 'XHTTP',
+      ),
+    );
+    expect(existing.ready, isTrue);
+    expect(existing.automatic, {service, sing, xray});
+    final clash = WindowsSetupPlan(
+      installed: existing.installed,
+      tun: true,
+      resolution: const CoreResolution(
+        primaryCore: VpnCoreType.mihomo,
+        reason: 'Clash',
+      ),
+    );
+    expect(clash.ready, isFalse);
+    expect(clash.automatic, {service, mihomo});
+  });
 
   test(
     'Xray in TUN mode needs sing-box and service. Proxy can use Xray alone',
@@ -192,7 +226,7 @@ void main() {
       );
       expect(proxy.ready, isTrue);
       expect(proxy.dependencies(awg), {service, awg});
-      expect(proxy.automatic, {service, sing, xray, mihomo});
+      expect(proxy.automatic, {xray});
     },
   );
 
@@ -335,6 +369,145 @@ void main() {
     },
   );
 
+  test('the common folder follows detected binaries and ignores the separate AmneziaWG app', () async {
+    final cores = CoreOrchestrator(
+      onStateChanged: (_) {},
+      onLog: (_) {},
+      enableSystemProxy: false,
+      serviceClient: WindowsServiceClient(port: 0, tokenFilePath: ''),
+    );
+    addTearDown(cores.dispose);
+    final trusted = CoreOrchestrator.trustedServiceCoresDirectory();
+    const local = CoreBinaryStatus(
+      coreType: VpnCoreType.xray,
+      expectedFileName: 'xray.exe',
+      resolvedPath: r'C:\UserCores\xray.exe',
+    );
+    final binary = CoreBinaryStatus(
+      coreType: VpnCoreType.mihomo,
+      expectedFileName: 'mihomo.exe',
+      versionText: 'v1',
+      resolvedPath: '$trusted\\mihomo.exe',
+      readyForService: false,
+      missingWintun: true,
+    );
+    const external = CoreBinaryStatus(
+      coreType: VpnCoreType.amneziaWg,
+      expectedFileName: 'amneziawg.exe',
+      resolvedPath: r'C:\Program Files\AmneziaWG\amneziawg.exe',
+    );
+    expect(
+      await cores.coresFolder([
+        external,
+        local,
+        binary,
+      ], const TrosServiceStatus()),
+      trusted,
+    );
+    expect(
+      await cores.coresFolder([external, local], const TrosServiceStatus()),
+      r'C:\UserCores',
+    );
+    final app = TrosAppState(
+      settings: const AppSettings(connectionMode: ConnectionMode.tun),
+      coreBinaries: [binary],
+    );
+    expect(app.needsWintun, isTrue);
+    expect(app.setupPlan.installed, isNot(contains(mihomo)));
+    expect(
+      app
+          .copyWith(
+            settings: const AppSettings(
+              connectionMode: ConnectionMode.systemProxy,
+            ),
+          )
+          .setupPlan
+          .installed,
+      contains(mihomo),
+    );
+  }, skip: !Platform.isWindows);
+
+  test('skipping optional components cannot bypass an unconfirmed strict Kill Switch', () {
+    const app = TrosAppState(
+      initialized: true,
+      setupGate: SetupGate.skipped,
+      settings: AppSettings(killSwitch: true, killSwitchFirewallBlock: true),
+      serviceRegistered: true,
+      serviceStatus: TrosServiceStatus(
+        reachable: true,
+        elevated: true,
+        version: '1.5.1',
+      ),
+      coreBinaries: [
+        CoreBinaryStatus(
+          coreType: VpnCoreType.singBox,
+          expectedFileName: 'sing-box.exe',
+          resolvedPath: 'sing-box.exe',
+          versionText: 'v1',
+        ),
+      ],
+    );
+    expect(app.setupPlan.ready, isTrue);
+    expect(app.connectionAllowed, isFalse);
+    expect(
+      app
+          .copyWith(
+            serviceStatus: const TrosServiceStatus(
+              reachable: true,
+              elevated: true,
+              version: '1.5.1',
+              killSwitch: true,
+            ),
+          )
+          .connectionAllowed,
+      isTrue,
+    );
+  });
+
+  test('an unresponsive install can time out or be cancelled without breaking service IPC', () async {
+    final previous = HttpOverrides.current;
+    HttpOverrides.global = null;
+    addTearDown(() => HttpOverrides.global = previous);
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final client = WindowsServiceClient(port: server.port, tokenFilePath: '');
+    addTearDown(client.dispose);
+    final cancel = Completer<void>();
+    var installs = 0;
+    server.listen((request) async {
+      await request.drain<void>();
+      if (request.uri.path == '/health') {
+        request.response.write(
+          '{"running":false,"elevated":true,"version":"1.5.0"}',
+        );
+        await request.response.close();
+      } else if (++installs == 2) {
+        cancel.complete();
+      } else if (installs == 3) {
+        request.response.statusCode = HttpStatus.gatewayTimeout;
+        await request.response.close();
+      }
+    });
+    await expectLater(
+      client.installCore('mihomo', timeout: const Duration(milliseconds: 400)),
+      throwsA(isA<TimeoutException>()),
+    );
+    await expectLater(
+      client.installCore(
+        'mihomo',
+        cancelled: cancel.future,
+        timeout: const Duration(seconds: 3),
+      ),
+      throwsA(isA<HttpException>()),
+    );
+    await expectLater(
+      client.installCore('mihomo'),
+      throwsA(isA<TimeoutException>()),
+    );
+    expect(installs, 3);
+    expect((await client.checkHealth()).reachable, isTrue);
+  }, skip: !Platform.isWindows);
+
   group('Windows shell', () {
     setUp(() => SharedPreferences.setMockInitialValues({}));
 
@@ -399,7 +572,7 @@ void main() {
           await _click(tester, 'Повторить');
           await tester.pump(const Duration(milliseconds: 60));
           expect(ctrl.attempts, hasLength(2));
-          expect(ctrl.attempts[0], {service, sing, xray, if (!manual) mihomo});
+          expect(ctrl.attempts[0], {service, sing, xray});
           expect(ctrl.attempts[1], ctrl.attempts.first);
           expect(ctrl.serviceRequests, [false, false]);
           expect(
@@ -449,6 +622,86 @@ void main() {
       expect(ctrl.attempts.single, {mihomo});
       await tester.pumpWidget(const SizedBox.shrink());
     });
+
+    for (final stall in [true, false]) {
+      testWidgets('optional Mihomo cannot block Xray TUN (stall=$stall)', (
+        tester,
+      ) async {
+        final ctrl = _Controller(tun: true)
+          ..stallMihomo = stall
+          ..failMihomo = !stall;
+        await _display(tester, ctrl, size: const Size(820, 580));
+        ctrl.setProfile(VpnCoreType.xray);
+        await tester.pump();
+        await _click(tester, 'Ручная настройка');
+        await _click(tester, 'Mihomo');
+        await _click(tester, 'Установить');
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(ctrl.downloads, [
+          VpnCoreType.singBox,
+          VpnCoreType.xray,
+          VpnCoreType.mihomo,
+        ]);
+        expect(ctrl.snapshot.canUseInstalled, isTrue);
+        if (!stall) {
+          expect(find.text('Не удалось установить Mihomo'), findsOneWidget);
+        }
+        await _click(tester, 'Продолжить с установленными ядрами');
+        await tester.pump();
+        expect(ctrl.snapshot.connectionAllowed, isTrue);
+        expect(ctrl.snapshot.downloadingCore, isNull);
+        expect(find.text('Подключение доступно после настройки'), findsNothing);
+        expect(find.text('Подключить'), findsWidgets);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+
+    testWidgets(
+      'a cancelled required download is retryable, never treated as installed',
+      (tester) async {
+        final ctrl = _Controller(tun: true)..stallMihomo = true;
+        await _display(tester, ctrl);
+        ctrl.setProfile(VpnCoreType.mihomo);
+        await tester.pump();
+        await _click(tester, 'Автоматическая настройка');
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(ctrl.downloads, [VpnCoreType.mihomo]);
+        await _click(tester, 'Отменить загрузку');
+        await tester.pump();
+        expect(ctrl.snapshot.connectionAllowed, isFalse);
+        expect(ctrl.snapshot.settingUp, isFalse);
+        ctrl.stallMihomo = false;
+        await _click(tester, 'Автоматическая настройка');
+        await tester.pump();
+        expect(ctrl.snapshot.connectionAllowed, isTrue);
+        expect(ctrl.serviceRequests, hasLength(1));
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
+      'installing via Settings after skipping clears banner without restarting',
+      (tester) async {
+        final ctrl = _Controller();
+        await _display(tester, ctrl);
+        ctrl.setProfile(VpnCoreType.mihomo);
+        await tester.pump();
+        await _click(tester, 'Продолжить без настройки');
+        await ctrl.downloadOrUpdateCore(VpnCoreType.xray);
+        await tester.pump();
+        expect(ctrl.snapshot.connectionAllowed, isFalse);
+        expect(
+          find.text('Подключение доступно после настройки'),
+          findsOneWidget,
+        );
+        ctrl.setProfile(VpnCoreType.xray);
+        await tester.pump();
+        expect(ctrl.snapshot.connectionAllowed, isTrue);
+        expect(find.text('Подключение доступно после настройки'), findsNothing);
+        expect(find.text('Подключить'), findsWidgets);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
     testWidgets(
       'large text keeps both setup choices and the back action accessible',
       (tester) async {

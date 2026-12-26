@@ -54,6 +54,7 @@ class _LogsScreenState extends ConsumerState<LogsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.watch(connectionDetailsProvider);
     final (logs, runtime, settings) = ref.watch(
       trosProvider.select((s) => (s.logs, s.runtime, s.settings)),
     );

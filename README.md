@@ -1,7 +1,7 @@
 <h1 align="center"><img src="assets/brand/mark.svg" width="32" height="32" alt=""> tros</h1>
 
 <p align="center">
-  <strong>Windows x64</strong> · <code>v0.2.1-beta</code> · <a href="https://tros.run/">tros.run</a> · <a href="LICENSE">MIT</a>
+  <strong>Windows x64</strong> · <code>v0.2.2-beta</code> · <a href="https://tros.run/">tros.run</a> · <a href="LICENSE">MIT</a>
 </p>
 
 <p align="center">
@@ -15,27 +15,38 @@
 Например, браузер может работать через туннель, а Проводник — обращаться к сетевому диску напрямую.
 
 > [!IMPORTANT]
-> **v0.2.1-beta — ранняя бета-версия.** Сейчас мы проводим аудит безопасности кода.
+> **v0.2.2-beta — ранняя бета-версия.** Сейчас мы проводим аудит безопасности кода.
 > Для знакомства с клиентом рекомендуем использовать тестовый профиль. Перед публикацией логов удалите из них ключи и ссылки на подписки.
 
-### Что изменилось в v0.2.1-beta
+### Что изменилось в v0.2.2-beta
 
-- **Настройка подключения.** При запуске tros проверяет ядра и службу Windows. Можно установить недостающие компоненты автоматически, выбрать их вручную или вернуться к настройке позже с главной. После отказа в правах администратора можно повторить попытку без повторной загрузки уже установленных ядер.
-- **Навигация.** Активную вкладку отмечает оранжевый мазок под названием.
-- **Анимация троса.** Когда соединение отключено, трос продолжает двигаться даже при переключении в другое окно. В свёрнутом окне и в трее анимация приостанавливается.
-- **Автозапуск Windows.** Если запись `tros` указывает на старую копию `tros.exe`, установленный клиент исправит путь и сохранит запуск в свёрнутом виде. Выключенный автозапуск останется выключенным. Копия из ZIP больше не перезаписывает запись установленного клиента.
-- **Установка поверх текущей версии.** Новый установщик сверяет версию и папку до остановки клиента и службы. Он разрешает повторную установку той же версии вручную и отклоняет откат на более раннюю. В старых установщиках этой проверки нет.
-- **Kill Switch.** Начиная с этой версии, отключение можно подтвердить удержанием кнопки установки в течение 1,5 секунды прямо в окне обновления. Если сеанс сменится до подтверждения Windows, tros попросит повторить действие.
-- **Восстановление соединения.** В разделе **Настройки → Общие** появился отдельный переключатель **Подключаться при запуске tros**. Он выключен по умолчанию. Если после обновления служба не подтвердит строгую блокировку трафика, tros предупредит на главной и пропустит автоматическое подключение.
+- **Подключение без лишних ядер.** Автоматическая настройка сначала устанавливает компоненты выбранного профиля. Если для подключения уже всё есть, недоступный Mihomo больше не блокирует другие профили. Нажмите **Продолжить с установленными ядрами**.
+- **Загрузка и повторная попытка.** Загрузку ядра можно отменить. Если сервер перестал отвечать, tros ограничивает время ожидания и предлагает повторить попытку. Если для Mihomo в режиме TUN не хватает только `wintun.dll`, tros скачивает эту библиотеку отдельно. В комплект входит служба Windows `tros-service` 1.5.1.
+- **Папка ядер.** Кнопка открывает каталог обнаруженных ядер. Путь под названием каждого установленного ядра ведёт в его папку.
+- **Проверка утечек.** В отчёте видны внешние адреса IPv4 и IPv6, все обнаруженные DNS-серверы, настройки прямых маршрутов и состояние Kill Switch. При тайм-ауте IPv6 остаётся непроверенным. Клиент указывает, использовала ли проверка системную маршрутизацию или локальный прокси.
+- **Результаты текущего подключения.** При смене профиля или переподключении tros сбрасывает предыдущий внешний IP и результаты проверки. При закрытии отчёта запросы к сервисам диагностики прекращаются.
+- **Фоновая работа.** Клиент запрашивает подробный список соединений только при просмотре логов или списка подключений. Счётчики трафика продолжают работать в трее.
+
+### Как читать отчёт о подключении
+
+Откройте **Настройки → Kill switch → Проверить утечки**. Ручная проверка обращается к внешним сервисам IP и DNS. Они видят адрес, с которого пришёл запрос. В зависимости от доступности tros использует ipwho.is, ip.sb, ipify.org, bash.ws и ipleak.net.
+
+- **Системные маршруты.** В режиме TUN на результат влияют правила Windows и исключения для прямого доступа. По одному внешнему IP нельзя подтвердить маршрут каждого приложения.
+- **Локальный прокси.** Проверка показывает, какой адрес виден через этот прокси. Другие программы могут использовать свои сетевые настройки.
+- **IPv6 и DNS.** Если сервис не ответил, повторите проверку позже. Разные страны у DNS-сервера и внешнего IP сами по себе не доказывают утечку.
 
 ### Первый запуск
 
-1. Если открылась **Настройка подключения**, выберите **Автоматическая настройка**. Клиент установит недостающие компоненты из стандартного набора (служба Windows, sing-box, Xray-core и Mihomo). Для установки или запуска службы подтвердите запрос Windows. Если выбрали «Нет», нажмите **Повторить**.
+1. Если открылась **Настройка подключения**, выберите **Автоматическая настройка**. Клиент проверит, что нужно выбранному профилю. Если профилей ещё нет, он предложит службу Windows, sing-box и Xray-core. Для установки или запуска службы подтвердите запрос Windows. Если выбрали «Нет», нажмите **Повторить**.
 2. Для своего набора выберите **Ручная настройка**. Нужен хотя бы один совместимый движок. Для TUN, Kill Switch и AmneziaWG требуется служба, а для Xray в режиме TUN также нужен sing-box. AmneziaWG устанавливается отдельно. Вернитесь в tros и нажмите **Проверить ещё раз**.
 3. На вкладке **Профили** импортируйте конфигурацию своего сервера или добавьте ссылку на подписку.
 4. На вкладке **Главная** выберите сервер и нажмите **Подключить**.
 
-Если выбрать **Продолжить без настройки**, профили и настройки останутся доступны. Чтобы подключиться, нажмите **Завершить настройку** на главной или на сам узел. При следующем запуске tros снова проверит компоненты с учётом вашего выбора.
+**Mihomo** нужен, например, для профиля Clash YAML. Если он не скачивается, можно подключиться через другой совместимый профиль и установить Mihomo позже в разделе **Настройки → Движок и ядра**. Если для Mihomo в режиме TUN не хватает только `wintun.dll`, повторная попытка скачает только эту библиотеку.
+
+Кнопка **Папка ядер** открывает каталог обнаруженных ядер. Служба Windows устанавливает их в `%ProgramData%\tros\cores`. Под каждым установленным ядром указан путь к его файлу. Нажмите на путь, чтобы открыть соответствующую папку.
+
+После **Продолжить без настройки** можно импортировать и выбирать профили. Если для подключения не хватает компонентов, нажмите **Завершить настройку** на главной или на сам узел. Когда нужные компоненты установлены, подключение доступно без перезапуска.
 
 ### Обновления
 
@@ -47,7 +58,7 @@
 | Через `*-setup.exe` | Завершите работу tros через значок в трее и запустите установщик обычным двойным щелчком. Он обновит клиент в прежней папке. Удалять текущую версию не нужно. |
 | Из портативного ZIP | Завершите работу tros, распакуйте весь архив в новую папку и обновите свой ярлык. Портативные копии остаются отдельными. |
 
-**При переходе с v0.2.0-beta** старый клиент ещё может попросить отключиться удержанием кнопки на главной. После перезапуска v0.2.1-beta учтёт настройку автоподключения. Если вы отключились вручную и автоподключение выключено, подключитесь снова на главной.
+**При переходе с v0.2.0-beta** старый клиент ещё может попросить отключиться удержанием кнопки на главной. После перезапуска v0.2.2-beta учтёт настройку автоподключения. Если вы отключились вручную и автоподключение выключено, подключитесь снова на главной.
 
 > [!WARNING]
 > Во время замены файлов служба останавливается, Kill Switch приостанавливается и трафик может идти напрямую. Приостановите чувствительные передачи до восстановления соединения. После обновления из клиента tros попытается восстановить активный сеанс. Проверьте статус на главной.
@@ -62,7 +73,7 @@
 
 Используйте ту же пару при следующих выпусках. [Сценарий выпуска](.github/workflows/release.yml) встраивает открытый ключ в клиент и подписывает тег, имя EXE и SHA-256 установщика. Самостоятельная сборка без открытого ключа не запустит загруженный установщик.
 
-Перед публикацией GitHub Actions проверяет два пути обновления с `v0.2.0-beta` на отдельных виртуальных машинах Windows. В первом запускается обычный установщик, во втором сценарий имитирует сигнал завершения от старого клиента. Используется опубликованный установщик с фиксированным SHA-256. Для этой проверки он должен оставаться доступным в GitHub Releases. Проверка не подключается к серверам пользователя.
+Перед публикацией GitHub Actions проверяет два пути обновления с `v0.2.1-beta` на отдельных виртуальных машинах Windows. В первом запускается обычный установщик, во втором сценарий имитирует сигнал завершения от старого клиента. Используется опубликованный установщик с фиксированным SHA-256. Для этой проверки он должен оставаться доступным в GitHub Releases. Проверка не подключается к серверам пользователя.
 
 </details>
 
@@ -107,7 +118,7 @@ Go записывает службу в `native/cores/tros-service.exe`. **Со�
 #### 3. Соберите клиент
 
 ```powershell
-flutter pub get
+flutter pub get --enforce-lockfile
 if ($LASTEXITCODE -ne 0) { throw "Не удалось получить зависимости" }
 flutter build windows --release
 if ($LASTEXITCODE -ne 0) { throw "Ошибка сборки клиента" }
@@ -134,7 +145,7 @@ Start-Process -FilePath (Join-Path $release 'tros.exe') -WorkingDirectory $relea
 
 ```powershell
 flutter analyze
-flutter test test/windows_setup_test.dart test/app_update_test.dart test/connection_control_test.dart test/dashboard_flags_speedtest_test.dart test/rope_color_test.dart test/ui_smoke_test.dart test/widget_test.dart
+flutter test test/windows_setup_test.dart test/app_update_test.dart test/network_diagnostics_test.dart test/connection_control_test.dart test/dashboard_flags_speedtest_test.dart test/rope_color_test.dart test/ui_smoke_test.dart test/widget_test.dart
 go -C native/windows_service test ./...
 ```
 
@@ -155,27 +166,38 @@ go -C native/windows_service test ./...
 For example, you can route your browser through a tunnel while File Explorer connects directly to a network drive.
 
 > [!IMPORTANT]
-> **v0.2.1-beta is an early beta.** We're currently auditing the code for security issues.
+> **v0.2.2-beta is an early beta.** We're currently auditing the code for security issues.
 > We recommend using a test profile while you explore the client. Remove keys and subscription links before sharing logs.
 
-### What's new in v0.2.1-beta
+### What's new in v0.2.2-beta
 
-- **Connection setup.** On startup, tros checks the cores and Windows service. Install missing components automatically, choose them manually, or finish setup later from Home. If you decline the administrator prompt, retry without downloading installed cores again.
-- **Navigation.** An orange brush stroke marks the active tab.
-- **Rope animation.** When disconnected, the rope keeps moving while another window has focus. It pauses when you minimize tros or hide it in the tray.
-- **Windows startup.** If the `tros` startup entry still points to an old `tros.exe`, the installed client corrects the path and preserves the option to start minimized. Startup stays off if disabled. Portable copies leave the installed client's entry alone.
-- **In-place upgrades.** The new installer checks the version and folder before stopping the client or service. You can reinstall the same version manually. Setup blocks downgrades. Previously released installers lack this check.
-- **Kill Switch.** Starting with this version, you can confirm disconnection by holding the install button in the update dialog for 1.5 seconds. If the session changes before Windows approval, tros asks you to try again.
-- **Reconnecting.** **Settings → General** now has a separate **Connect when tros starts** switch, off by default. If the service cannot confirm strict Kill Switch protection after an update, tros shows a warning on Home and skips automatic connection.
+- **Connect with the cores you have.** Automatic setup installs the components your selected profile needs first. If those components are ready, a failed Mihomo download no longer blocks other profiles. Choose **Continue with installed cores**.
+- **Cancel and retry downloads.** You can cancel a core download. If the server stops responding, tros times out and offers a retry. If Mihomo in TUN mode only needs `wintun.dll`, retrying downloads just that library. This release includes Windows service `tros-service` 1.5.1.
+- **Cores folder.** The button opens the folder where tros found the cores. Click the path under an installed core to open its own folder.
+- **Leak checks.** The report shows external IPv4 and IPv6 addresses, all DNS servers the check detected, direct routing settings and Kill Switch status. An IPv6 timeout leaves the result unconfirmed. The report tells you whether the check used system routing or the local proxy.
+- **Results for the current connection.** Switching profiles or reconnecting clears the previous external IP and report. Closing the report cancels pending requests to diagnostic services.
+- **Background activity.** The app requests the full list of connections only while you view logs or inspect connections. Traffic counters keep running in the system tray.
+
+### Reading a connection report
+
+Open **Settings → Kill switch → Check for leaks**. A manual check contacts external IP and DNS services. They can see the source address of each request. Depending on availability, tros uses ipwho.is, ip.sb, ipify.org, bash.ws and ipleak.net.
+
+- **System routing.** In TUN mode, Windows routes and direct access rules affect the result. A single external IP cannot confirm the route of every application.
+- **Local proxy.** This check shows the address visible through the proxy. Other apps may use their own network settings.
+- **IPv6 and DNS.** If a service times out, try again later. A difference between the countries of the DNS server and the external IP alone does not establish a leak.
 
 ### First launch
 
-1. If **Connection setup** appears, choose **Automatic setup**. This installs any missing components from the standard set (Windows service, sing-box, Xray-core and Mihomo). Approve the Windows prompt to install or start the service. If you choose No, click **Retry**.
+1. If **Connection setup** appears, choose **Automatic setup**. The client checks what your selected profile needs. With no profiles yet, setup offers the Windows service, sing-box and Xray-core. Approve the Windows prompt to install or start the service. If you choose No, click **Retry**.
 2. For a smaller set, choose **Manual setup**. You need at least one compatible core. TUN, Kill Switch and AmneziaWG require the service. Xray in TUN mode also needs sing-box. Install AmneziaWG separately, then return to tros and click **Check again**.
 3. In **Profiles**, import your server configuration or add a subscription link.
 4. On the **Home** tab, select a server and click **Connect**.
 
-**Continue without setup** keeps profiles and settings available. To connect, click **Finish setup** on Home or click the knot. On each launch, tros checks the components you selected.
+Some profiles, including Clash YAML, require **Mihomo**. If the download fails, you can connect with another compatible profile and install Mihomo later in **Settings → Engine & cores**. If Mihomo in TUN mode only lacks `wintun.dll`, retrying downloads just that library.
+
+**Cores folder** opens the directory of the detected cores. The Windows service installs them in `%ProgramData%\tros\cores`. Click the path shown under each installed core to open its own directory.
+
+**Continue without setup** lets you import and select profiles. If components are missing, click **Finish setup** on Home or click the knot. Once the required components are installed, you can connect without restarting.
 
 ### Updates
 
@@ -187,7 +209,7 @@ Use **About → Check for updates** to check manually. By default, tros checks G
 | With `*-setup.exe` | Quit tros from the system tray and double-click the installer. It updates the client in its existing folder. You can leave the current version installed. |
 | Portable ZIP | Quit tros, extract the full archive into a new folder and update your shortcut. Portable copies remain separate. |
 
-**When upgrading from v0.2.0-beta**, the old client may still ask you to hold the disconnect button on Home. After restarting, v0.2.1-beta respects your auto-connect setting. If you disconnected manually and auto-connect is off, reconnect from Home.
+**When upgrading from v0.2.0-beta**, the old client may still ask you to hold the disconnect button on Home. After restarting, v0.2.2-beta respects your auto-connect setting. If you disconnected manually and auto-connect is off, reconnect from Home.
 
 > [!WARNING]
 > While Setup replaces files, the service stops and Kill Switch pauses. Traffic may go directly. Pause sensitive transfers until the connection is restored. After an in-app update, tros will try to restore an active session. Check the status on Home.
@@ -202,7 +224,7 @@ Run `node .\tool\generate_update_key.cjs` once on a trusted machine with Node.js
 
 Reuse this pair across releases. The [release workflow](.github/workflows/release.yml) embeds the public key in the client and signs the tag, installer filename and SHA-256. A custom build without the public key cannot launch a downloaded installer through the updater.
 
-Before publishing, GitHub Actions checks two upgrade paths from `v0.2.0-beta` on separate Windows runners. One runs the standalone installer. The other simulates the old client's shutdown acknowledgement. Both use the published installer with a pinned SHA-256, so keep that asset available on GitHub Releases. Neither check connects to a user's server.
+Before publishing, GitHub Actions checks two upgrade paths from `v0.2.1-beta` on separate Windows runners. One runs the standalone installer. The other simulates the old client's shutdown acknowledgement. Both use the published installer with a pinned SHA-256, so keep that asset available on GitHub Releases. Neither check connects to a user's server.
 
 </details>
 
@@ -247,7 +269,7 @@ Go writes the service to `native/cores/tros-service.exe`. **Build it before star
 #### 3. Build the client
 
 ```powershell
-flutter pub get
+flutter pub get --enforce-lockfile
 if ($LASTEXITCODE -ne 0) { throw "Could not fetch dependencies" }
 flutter build windows --release
 if ($LASTEXITCODE -ne 0) { throw "Could not build the client" }
@@ -274,7 +296,7 @@ To move the client to another computer, copy the **entire Release folder**, incl
 
 ```powershell
 flutter analyze
-flutter test test/windows_setup_test.dart test/app_update_test.dart test/connection_control_test.dart test/dashboard_flags_speedtest_test.dart test/rope_color_test.dart test/ui_smoke_test.dart test/widget_test.dart
+flutter test test/windows_setup_test.dart test/app_update_test.dart test/network_diagnostics_test.dart test/connection_control_test.dart test/dashboard_flags_speedtest_test.dart test/rope_color_test.dart test/ui_smoke_test.dart test/widget_test.dart
 go -C native/windows_service test ./...
 ```
 

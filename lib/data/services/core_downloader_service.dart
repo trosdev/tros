@@ -34,8 +34,8 @@ class CoreDownloaderService {
       : _dio = dio ??
             Dio(
               BaseOptions(
-                connectTimeout: const Duration(seconds: 20),
-                receiveTimeout: const Duration(minutes: 4),
+                connectTimeout: const Duration(seconds: 10),
+                receiveTimeout: const Duration(seconds: 15),
                 headers: const {
                   'Accept': 'application/vnd.github+json',
                   'User-Agent': 'tros/1.0',
@@ -135,6 +135,7 @@ class CoreDownloaderService {
   Future<String?> _resolveExpectedAssetSha256(
     List<Map<String, dynamic>> assets,
     Map<String, dynamic> matched,
+    CancelToken? cancelToken,
   ) async {
     final direct = parseGithubAssetDigest(matched['digest']);
     if (direct != null) return direct;
@@ -160,12 +161,15 @@ class CoreDownloaderService {
       try {
         final resp = await _dio.get<String>(
           url,
+          cancelToken: cancelToken,
           options: Options(responseType: ResponseType.plain),
         );
         final body = resp.data ?? '';
         final parsed = parseChecksumText(body, assetName);
         if (parsed != null) return parsed;
-      } catch (_) {}
+      } on DioException catch (error) {
+        if (CancelToken.isCancel(error)) rethrow;
+      }
     }
     return null;
   }
@@ -185,6 +189,7 @@ class CoreDownloaderService {
   Future<CoreDownloadResult> downloadLatest({
     required VpnCoreType coreType,
     required String targetCoresDir,
+    CancelToken? cancelToken,
     void Function(String status)? onStatus,
   }) async {
     if (!Platform.isWindows) {
@@ -226,6 +231,7 @@ class CoreDownloaderService {
     onStatus?.call('Проверка последнего релиза $repo...');
     final releaseResp = await _dio.get<Map<String, dynamic>>(
       'https://api.github.com/repos/$repo/releases/latest',
+      cancelToken: cancelToken,
     );
     final data = releaseResp.data ?? const <String, dynamic>{};
     final tag = data['tag_name']?.toString() ?? 'latest';
@@ -265,9 +271,9 @@ class CoreDownloaderService {
       final extractDir = p.join(tempDir.path, 'extracted');
 
       onStatus?.call('Скачивание $assetName ($tag)...');
-      await _dio.download(downloadUrl, zipPath);
+      await _dio.download(downloadUrl, zipPath, cancelToken: cancelToken);
 
-      final expectedSha256 = await _resolveExpectedAssetSha256(assets, matched);
+      final expectedSha256 = await _resolveExpectedAssetSha256(assets, matched, cancelToken);
       if (expectedSha256 != null) {
         onStatus?.call('Проверка SHA-256 для $assetName...');
         final actualSha256 = await computeFileSha256(zipPath);
@@ -309,6 +315,7 @@ class CoreDownloaderService {
         throw StateError('В архиве $assetName не найден $exeName.');
       }
       await _verifyPeHeader(foundExe, exeName);
+      if (cancelToken?.isCancelled == true) throw cancelToken!.cancelError!;
 
       final destExe = p.join(targetDir.path, exeName);
       await _atomicReplaceFile(foundExe, destExe);
@@ -330,9 +337,11 @@ class CoreDownloaderService {
           try {
             await ensureWintunDll(
               targetCoresDir: targetDir.path,
+              cancelToken: cancelToken,
               onStatus: onStatus,
             );
           } catch (e) {
+            if (cancelToken?.isCancelled == true) rethrow;
             onStatus?.call(
               'Предупреждение: не удалось загрузить wintun.dll для Mihomo TUN ($e).',
             );
@@ -359,6 +368,7 @@ class CoreDownloaderService {
   /// digest, and atomically installs `wintun/bin/amd64/wintun.dll` into [targetCoresDir].
   Future<String> ensureWintunDll({
     required String targetCoresDir,
+    CancelToken? cancelToken,
     void Function(String status)? onStatus,
   }) async {
     if (!Platform.isWindows) {
@@ -373,7 +383,7 @@ class CoreDownloaderService {
       final extractDir = p.join(tempDir.path, 'extracted');
 
       onStatus?.call('Скачивание официального wintun.dll (0.14.1) для Mihomo TUN...');
-      await _dio.download(wintunDownloadUrl, zipPath);
+      await _dio.download(wintunDownloadUrl, zipPath, cancelToken: cancelToken);
 
       final actualSha256 = await computeFileSha256(zipPath);
       if (actualSha256 != wintunZipSha256) {
@@ -399,6 +409,7 @@ class CoreDownloaderService {
         throw StateError('В архиве wintun-0.14.1.zip не найден bin/amd64/wintun.dll.');
       }
       await _verifyPeHeader(dllFile, 'wintun.dll');
+      if (cancelToken?.isCancelled == true) throw cancelToken!.cancelError!;
 
       final targetDir = Directory(targetCoresDir);
       if (!targetDir.existsSync()) {

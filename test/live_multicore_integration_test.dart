@@ -1643,7 +1643,7 @@ rules:
               "packet_encoding": "xudp",
               "tls": {
                 "enabled": true,
-                "server_name": "www.turku.fi",
+                "server_name": "fi.example.net",
                 "utls": { "enabled": true, "fingerprint": "chrome" },
                 "reality": {
                   "enabled": true,
@@ -2041,7 +2041,7 @@ rules:
             uuidOrPassword: '11111111-2222-3333-4444-555555555555',
             flow: 'xtls-rprx-vision',
             security: SecurityType.reality,
-            sni: 'www.turku.fi',
+            sni: 'fi.example.net',
             publicKey: 'AiQc9TuwXn5NYP9cPQ_LXeJpnqh9q4H5v0v824DMym8',
             shortId: 'a1b2',
             createdAt: DateTime(2026),

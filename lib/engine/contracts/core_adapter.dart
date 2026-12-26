@@ -57,6 +57,7 @@ class CoreBinaryStatus {
     this.resolvedPath,
     this.versionText,
     this.readyForService = true,
+    this.missingWintun = false,
   });
 
   final VpnCoreType coreType;
@@ -64,6 +65,7 @@ class CoreBinaryStatus {
   final String? resolvedPath;
   final String? versionText;
   final bool readyForService;
+  final bool missingWintun;
 
   bool get isInstalled => resolvedPath != null;
 }

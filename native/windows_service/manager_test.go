@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -478,6 +479,61 @@ func TestValidateConfigContentAndAwgSanitization(t *testing.T) {
 	}
 	if !strings.Contains(out, "[Interface]") || !strings.Contains(out, "[Peer]") {
 		t.Fatalf("sanitized AWG config missing sections: %q", out)
+	}
+}
+
+func TestInstallerStalledServer(t *testing.T) {
+	for _, step := range []string{"headers", "body", "cancel"} {
+		t.Run(step, func(t *testing.T) {
+			// A local server deliberately stops responding. No request goes to
+			// GitHub, Wintun or the user's running Windows service.
+			started := make(chan struct{})
+			disconnected := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if step == "body" {
+					_, _ = w.Write([]byte("partial"))
+					w.(http.Flusher).Flush()
+				}
+				close(started)
+				<-r.Context().Done()
+				close(disconnected)
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			installer := NewCoreInstaller(nil)
+			installer.idleTimeout = 150 * time.Millisecond
+			if step == "cancel" {
+				installer.idleTimeout = time.Minute
+				go func() {
+					select {
+					case <-started:
+						cancel()
+					case <-ctx.Done():
+					}
+				}()
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := installer.fetch(req)
+			if err == nil {
+				_, err = io.ReadAll(resp.Body)
+				resp.Body.Close()
+			}
+			if err == nil || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				t.Fatalf("Expected prompt interruption, got %v (parent %v)", err, ctx.Err())
+			}
+			if step != "cancel" && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Stalled %s was not identified as a timeout: %v", step, err)
+			}
+			select {
+			case <-disconnected:
+			case <-time.After(time.Second):
+				t.Fatal("Install left an active download behind")
+			}
+		})
 	}
 }
 

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Версия релиза (например, v0.2.1-beta)"
+        description: "Версия релиза (например, v0.2.2-beta)"
         required: true
-        default: "v0.2.1-beta"
+        default: "v0.2.2-beta"
         type: string
 
 permissions:
@@ -112,8 +112,7 @@ jobs:
             $heading = [regex]::Escape("### $($headings[$language]) $env:TAG")
             $section = [regex]::Match($readme, "(?ms)^$heading\r?\n.*?(?=^#{2,3} |\z)").Value.Trim()
             if (-not $section) {
-              Write-Warning "No $language changelog for $env:TAG. Skipping this section."
-              continue
+              throw "Missing $language release notes for $env:TAG in README.md"
             }
             $end = [guid]::NewGuid().ToString()
             "$language<<$end", $section, $end | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -177,6 +176,9 @@ jobs:
       # Windows service
       # --------------------------------------------------
 
+      - name: Test tros-service
+        run: go -C native/windows_service test -count=1 ./...
+
       - name: Build tros-service
         env:
           GOOS: windows
@@ -209,8 +211,8 @@ jobs:
       - name: Install Flutter dependencies
         run: flutter pub get --enforce-lockfile
 
-      - name: Check updates and Windows component setup
-        run: flutter test --no-pub test/app_update_test.dart test/windows_setup_test.dart
+      - name: Check updates, Windows component setup and network diagnostics
+        run: flutter test --no-pub test/app_update_test.dart test/windows_setup_test.dart test/network_diagnostics_test.dart
 
       - name: Build Flutter application
         run: >-
@@ -436,9 +438,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $version = $env:TAG.Substring(1)
-          $base = '0.2.0-beta'
+          $base = '0.2.1-beta'
           $old = Join-Path $env:RUNNER_TEMP 'previous-setup.exe'
-          $expected = '29727113279b9ece4fa2ccdbdddbe1a58dd67397e377f3eb20250c9f8065a60d'
+          $expected = 'a55cf6681697bd8333cd98ad3497fbc622a3572995e42d7582c0c308bd6a9e5f'
           $url = "https://github.com/trosdev/tros/releases/download/v$base/tros-v$base-windows-x64-setup.exe"
           Invoke-WebRequest -Uri $url -OutFile $old -MaximumRetryCount 3 -TimeoutSec 90
           if ((Get-FileHash -LiteralPath $old).Hash -ne $expected) {

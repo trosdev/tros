@@ -119,7 +119,7 @@ void main() {
         'vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls#%F0%9F%87%AB%F0%9F%87%AE%20Node',
       );
       final byCity = UriProfileParser.parseSingle(
-        'vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls#Helsinki-Turku-443',
+        'vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls#Helsinki-Demo1-443',
       );
       expect(byEmoji?.countryCode, 'FI');
       expect(byCity?.countryCode, 'FI');
@@ -3598,7 +3598,7 @@ rules:
         "outbounds": [
           {
             "type": "vless",
-            "tag": "Helsinki-Turku",
+            "tag": "Helsinki-Demo1",
             "server": "198.51.100.192",
             "server_port": 443,
             "uuid": "11111111-2222-3333-4444-555555555555",
@@ -3606,7 +3606,7 @@ rules:
             "packet_encoding": "packetaddr",
             "tls": {
               "enabled": true,
-              "server_name": "www.turku.fi",
+              "server_name": "fi.example.net",
               "utls": { "enabled": true, "fingerprint": "chrome" },
               "reality": {
                 "enabled": true,
@@ -3627,7 +3627,7 @@ rules:
       expect(inspectNoInb.parsedProfiles.length, 1);
       final p1 = inspectNoInb.parsedProfiles.first;
       expect(p1.protocol, VpnProtocol.vless);
-      expect(p1.name, 'Helsinki-Turku');
+      expect(p1.name, 'Helsinki-Demo1');
       expect(p1.countryCode, 'FI');
       expect(p1.flow, 'xtls-rprx-vision');
       expect(p1.extraParams['packetEncoding'], 'packetaddr');
@@ -3766,7 +3766,7 @@ rules:
             "packet_encoding": "xudp",
             "tls": {
               "enabled": true,
-              "server_name": "www.turku.fi",
+              "server_name": "fi.example.net",
               "utls": { "enabled": true, "fingerprint": "chrome" },
               "reality": {
                 "enabled": true,
@@ -4229,7 +4229,7 @@ rules:
         uuidOrPassword: '11111111-2222-3333-4444-555555555555',
         flow: 'xtls-rprx-vision',
         security: SecurityType.reality,
-        sni: 'www.turku.fi',
+        sni: 'fi.example.net',
         publicKey: 'AiQc9TuwXn5NYP9cPQ_LXeJpnqh9q4H5v0v824DMym8',
         shortId: 'a1b2',
         createdAt: DateTime(2026),
@@ -7021,6 +7021,7 @@ rules:
       final orchestrator = CoreOrchestrator(
         onStateChanged: (_) {},
         onLog: (_) {},
+        enableSystemProxy: false, // Never change the host proxy on test teardown.
       );
       addTearDown(orchestrator.dispose);
 
@@ -7241,8 +7242,8 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC
 
   group('Package 5 — Native WFP Kill Switch (P0.3) Dart client integration', () {
     test('TrosServiceStatus parses v1.5.0 WFP Kill Switch metadata and version gate', () {
-      expect(WindowsServiceClient.expectedServiceVersion, '1.5.0');
-      expect(CoreOrchestrator.expectedServiceVersion, '1.5.0');
+      expect(WindowsServiceClient.expectedServiceVersion, '1.5.1');
+      expect(CoreOrchestrator.expectedServiceVersion, '1.5.1');
 
       final st150 = TrosServiceStatus.fromJson(const {
         'running': true,

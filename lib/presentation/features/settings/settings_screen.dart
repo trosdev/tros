@@ -27,6 +27,7 @@ import '../../theme/tros_theme.dart';
 import '../../widgets/mono_components.dart';
 import '../routing/routing_screen.dart';
 import '../routing/split_tunnel_screen.dart';
+import 'leak_check_dialog.dart';
 
 enum _SettingsSection {
   general,
@@ -57,6 +58,26 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   _SettingsSection? _returnSection;
   final _routingHeaderCtrl = RoutingHeaderController();
   bool _showProxyPassword = false;
+
+  Future<void> _downloadCore(VpnCoreType type) async {
+    final issue = await ref.read(trosProvider.notifier).downloadOrUpdateCore(type);
+    if (!mounted || issue == null || issue == SetupIssue.cancelled || issue == SetupIssue.busy) return;
+    final str = TrosStrings.of(context);
+    final name = issue == SetupIssue.wintun ? 'wintun.dll' : str.coreName(type);
+    final message = issue == SetupIssue.service
+        ? (str.isEn ? 'Start or update the Windows service for TUN.' : 'Для TUN запустите или обновите службу Windows.')
+        : issue == SetupIssue.timeout
+        ? (str.isEn ? '$name download timed out.' : 'Время загрузки $name истекло. Сервер не отвечает.')
+        : (str.isEn
+            ? 'Could not download $name. Check your connection or try again later.'
+            : 'Не удалось скачать $name. Проверьте сеть или повторите попытку позже.');
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(message),
+      action: SnackBarAction(label: str.retryAction, onPressed: () {
+        if (mounted) unawaited(_downloadCore(type));
+      }),
+    ));
+  }
 
   Future<void> _installService() async {
     final issue = await ref.read(trosProvider.notifier).installWindowsService();
@@ -3167,236 +3188,17 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     BuildContext context, {
     required TrosStrings str,
     required TrosController ctrl,
-  }) async {
-    LeakCheckReport? report;
-    var loading = true;
-    var started = false;
-
-    Future<void> runTest(
-      bool Function() isDialogMounted,
-      void Function(void Function()) setLocal,
-    ) async {
-      if (!isDialogMounted()) return;
-      setLocal(() => loading = true);
-      final res = await ctrl.runLeakCheck();
-      if (isDialogMounted()) {
-        setLocal(() {
-          report = res;
-          loading = false;
-        });
-      }
-    }
-
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setLocal) {
-          if (!started) {
-            started = true;
-            Future.microtask(() => runTest(() => ctx.mounted, setLocal));
-          }
-          final p = ctx.mono;
-          final r = report;
-          return Dialog(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 520),
-              child: Padding(
-                padding: const EdgeInsets.all(20),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Icon(Icons.radar_rounded, size: 20, color: p.fg),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            str.leakDialogTitle,
-                            style: Theme.of(ctx).textTheme.titleMedium
-                                ?.copyWith(fontSize: 16),
-                          ),
-                        ),
-                        TrosIconButton(
-                          icon: Icons.close_rounded,
-                          size: 18,
-                          boxSize: 30,
-                          onPressed: () => Navigator.of(ctx).pop(),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 16),
-                    if (loading && r == null)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 28),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: p.fgMuted,
-                              ),
-                            ),
-                            const SizedBox(width: 12),
-                            Text(
-                              str.leakChecking,
-                              style: TextStyle(fontSize: 13, color: p.fgMuted),
-                            ),
-                          ],
-                        ),
-                      )
-                    else if (r != null) ...[
-                      // 1. IPv4
-                      _LeakDiagCard(
-                        icon: Icons.public_rounded,
-                        title: str.leakIpv4Title,
-                        value: r.ipv4 != null
-                            ? '${r.ipv4!.ip}${r.ipv4!.locationLabel.isNotEmpty ? ' · ${r.ipv4!.locationLabel}' : ''}'
-                            : str.leakFailed,
-                        detail: r.ipv4?.isp.isNotEmpty == true
-                            ? r.ipv4!.isp
-                            : (r.ipv4Error ?? ''),
-                        badgeLabel: r.ipv4 == null
-                            ? (r.firewall.isBlockingActive
-                                  ? 'BLOCKED'
-                                  : 'OFFLINE')
-                            : (r.ipv4!.viaProxy ? 'VIA PROXY' : 'DIRECT'),
-                        badgeColor: r.ipv4 == null
-                            ? (r.firewall.isBlockingActive
-                                  ? p.statusGreen
-                                  : p.fgMuted)
-                            : (r.ipv4!.viaProxy
-                                  ? p.statusGreen
-                                  : p.statusAmber),
-                      ),
-                      const SizedBox(height: 8),
-                      // 2. IPv6
-                      _LeakDiagCard(
-                        icon: Icons.router_rounded,
-                        title: str.leakIpv6Title,
-                        value: r.ipv6Blocked
-                            ? str.leakIpv6Safe
-                            : (r.ipv6Address ?? ''),
-                        detail: r.hasIpv6Leak ? str.leakIpv6LeakWarn : '',
-                        badgeLabel: r.hasIpv6Leak
-                            ? 'LEAK'
-                            : (r.ipv6Blocked ? 'SAFE' : 'IPV6'),
-                        badgeColor: r.hasIpv6Leak
-                            ? p.statusRed
-                            : (r.ipv6Blocked ? p.statusGreen : p.fgMuted),
-                      ),
-                      const SizedBox(height: 8),
-                      // 3. DNS (edns.ip-api.com)
-                      _LeakDiagCard(
-                        icon: Icons.dns_rounded,
-                        title: str.leakDnsTitle,
-                        value: r.dns != null
-                            ? '${r.dns!.dnsIp}${r.dns!.dnsGeo.isNotEmpty ? ' · ${r.dns!.dnsGeo}' : ''}'
-                            : str.leakFailed,
-                        detail: r.dns != null && r.dns!.ednsIp.isNotEmpty
-                            ? 'EDNS: ${r.dns!.ednsIp} (${r.dns!.ednsGeo})'
-                            : (r.dnsError ?? ''),
-                        badgeLabel: r.dns != null ? 'DNS' : 'N/A',
-                        badgeColor: r.dns != null ? p.fg : p.fgMuted,
-                      ),
-                      const SizedBox(height: 8),
-                      // 4. Local Protection Audit
-                      Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: p.surfaceElevated,
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(color: p.border),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              str.leakAuditTitle,
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w500,
-                                color: p.fgMuted,
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                            Wrap(
-                              spacing: 8,
-                              runSpacing: 8,
-                              children: [
-                                _AuditChip(
-                                  label: r.effectiveTunMode ? 'TUN' : 'Proxy',
-                                  ok: r.effectiveTunMode,
-                                ),
-                                _AuditChip(
-                                  label: 'Strict route',
-                                  ok: r.effectiveStrictRoute,
-                                ),
-                                _AuditChip(
-                                  label: r.effectiveBypassRu
-                                      ? (str.isEn
-                                            ? 'Direct regional routes'
-                                            : 'Сайты РФ напрямую')
-                                      : (str.isEn
-                                            ? 'Regional sites via tunnel'
-                                            : 'Сайты РФ через туннель'),
-                                  ok: !r.effectiveBypassRu,
-                                ),
-                                _AuditChip(
-                                  label: r.firewall.isBlockingActive
-                                      ? 'Firewall ON'
-                                      : 'Firewall OFF',
-                                  ok: r.firewall.isBlockingActive,
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                    const SizedBox(height: 16),
-                    Row(
-                      children: [
-                        MonoButton(
-                          label: str.leakOpenWebRtc,
-                          icon: Icons.open_in_new_rounded,
-                          compact: true,
-                          onPressed: () {
-                            if (Platform.isWindows) {
-                              Process.run('cmd', [
-                                '/c',
-                                'start',
-                                '',
-                                'https://ipleak.net',
-                              ]);
-                            }
-                          },
-                        ),
-                        const Spacer(),
-                        MonoButton(
-                          label: str.leakRecheck,
-                          icon: Icons.refresh_rounded,
-                          compact: true,
-                          loading: loading,
-                          onPressed: loading
-                              ? null
-                              : () => runTest(() => ctx.mounted, setLocal),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          );
-        },
+  }) => showDialog<void>(
+    context: context,
+    builder: (_) => Consumer(
+      builder: (context, ref, _) => LeakCheckDialog(
+        str: str,
+        sessionKey: ref.watch(trosProvider.select((s) => s.runtime.sessionKey)),
+        runCheck: ctrl.runLeakCheck,
+        cancelCheck: ctrl.cancelLeakCheck,
       ),
-    );
-  }
+    ),
+  );
 
   Widget _buildDnsSection(
     BuildContext context,
@@ -3676,6 +3478,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   bin.coreType == VpnCoreType.xray ||
                   bin.coreType == VpnCoreType.mihomo);
           final isThisDownloading = downloadingCore == bin.coreType;
+          final needsWintun = bin.missingWintun &&
+              s.effectiveForCore.connectionMode == ConnectionMode.tun;
           return Column(
             children: [
               if (idx > 0) Divider(color: p.border, height: 1),
@@ -3699,12 +3503,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                               ),
                               const SizedBox(width: 8),
                               Text(
-                                bin.isInstalled
+                                needsWintun
+                                    ? (str.isEn ? 'Requires wintun.dll' : 'Нужен wintun.dll')
+                                    : bin.isInstalled
                                     ? str.coreInstalled
                                     : str.coreNotFound,
                                 style: TextStyle(
                                   fontSize: 12,
-                                  color: bin.isInstalled
+                                  color: needsWintun ? p.statusAmber : bin.isInstalled
                                       ? p.statusGreen
                                       : p.fgSubtle,
                                 ),
@@ -3718,19 +3524,44 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(fontSize: 12, color: p.fgMuted),
                           ),
+                          if (Platform.isWindows && bin.resolvedPath != null)
+                            Tooltip(
+                              message: bin.resolvedPath!,
+                              child: TrosAction(
+                                onTap: () => Process.run('explorer', [
+                                  File(bin.resolvedPath!).parent.path,
+                                ]),
+                                builder: (context, hover) => Padding(
+                                  padding: const EdgeInsets.symmetric(vertical: 4),
+                                  child: Text(
+                                    bin.resolvedPath!,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: hover ? p.accentFg : p.fgMuted,
+                                      decoration: hover ? TextDecoration.underline : null,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
                         ],
                       ),
                     ),
                     if (canDownload) ...[
                       const SizedBox(width: 12),
                       MonoButton(
-                        label: bin.isInstalled ? str.refresh : str.download,
-                        icon: Icons.download_rounded,
+                        label: isThisDownloading ? str.cancel
+                            : (needsWintun ? str.retryAction
+                            : bin.isInstalled ? str.refresh : str.download),
+                        icon: isThisDownloading ? Icons.close_rounded : Icons.download_rounded,
                         compact: true,
-                        loading: isThisDownloading,
-                        onPressed: downloadingCore != null
+                        onPressed: isThisDownloading
+                            ? ctrl.cancelCoreDownload
+                            : downloadingCore != null
                             ? null
-                            : () => ctrl.downloadOrUpdateCore(bin.coreType),
+                            : () => _downloadCore(bin.coreType),
                       ),
                     ],
                   ],
@@ -4221,129 +4052,6 @@ class _KillSwitchBulletRow extends StatelessWidget {
                 color: Color.lerp(p.fgMuted, p.fg, 0.35),
                 height: 1.38,
               ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _LeakDiagCard extends StatelessWidget {
-  const _LeakDiagCard({
-    required this.icon,
-    required this.title,
-    required this.value,
-    this.detail = '',
-    required this.badgeLabel,
-    required this.badgeColor,
-  });
-
-  final IconData icon;
-  final String title;
-  final String value;
-  final String detail;
-  final String badgeLabel;
-  final Color badgeColor;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = context.mono;
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      decoration: BoxDecoration(
-        color: p.surfaceElevated,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: p.border),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(top: 4),
-            child: Icon(icon, size: 17, color: p.fgMuted),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: TextStyle(fontSize: 12, color: p.fgMuted)),
-                const SizedBox(height: 4),
-                Text(
-                  value,
-                  style: TrosTheme.monoStyle(context, size: 12.5, color: p.fg),
-                ),
-                if (detail.trim().isNotEmpty) ...[
-                  const SizedBox(height: 4),
-                  Text(
-                    detail,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 12, color: p.fgMuted),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-            decoration: BoxDecoration(
-              color: badgeColor.withValues(alpha: 0.14),
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: badgeColor.withValues(alpha: 0.35)),
-            ),
-            child: Text(
-              badgeLabel,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: badgeColor,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _AuditChip extends StatelessWidget {
-  const _AuditChip({required this.label, required this.ok});
-
-  final String label;
-  final bool ok;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = context.mono;
-    final fg = ok ? p.statusGreen : p.fgMuted;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: fg.withValues(alpha: 0.10),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: fg.withValues(alpha: 0.28)),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            ok
-                ? Icons.check_circle_outline_rounded
-                : Icons.info_outline_rounded,
-            size: 13,
-            color: fg,
-          ),
-          const SizedBox(width: 4),
-          Text(
-            label,
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w500,
-              color: fg,
             ),
           ),
         ],

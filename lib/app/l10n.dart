@@ -714,8 +714,8 @@ class TrosStrings {
 
   String get ksCheckLeaksTitle => isEn ? 'Check for leaks' : 'Проверить утечки';
   String get ksCheckLeaksSub => isEn
-      ? 'See what sites can learn about you'
-      : 'Узнайте, что внешние сайты видят о вашем подключении';
+      ? 'Check external IPs, DNS servers and local protection'
+      : 'Внешние IP-адреса, DNS-серверы и локальная защита';
 
   // Home screen Kill Switch banners & Hold-to-Stop hint
   String get ksHomeBlockedBanner => isEn
@@ -850,27 +850,49 @@ class TrosStrings {
 
   // Built-in Leak Check Dialog
   String get leakDialogTitle =>
-      isEn ? 'Connection leak check' : 'Проверка утечек подключения';
+      isEn ? 'Connection leak check' : 'Проверка утечек';
   String get leakChecking => isEn
-      ? 'Checking IPv4, IPv6, DNS and Firewall…'
-      : 'Проверяем IPv4, IPv6, DNS и фаервол…';
+      ? 'Checking IP addresses, DNS and Kill Switch…'
+      : 'Проверяем IP-адреса, DNS и Kill Switch…';
   String get leakIpv4Title => isEn ? 'External IPv4' : 'Внешний IPv4';
-  String get leakIpv6Title => isEn ? 'IPv6 exposure' : 'Утечка IPv6';
-  String get leakIpv6Safe =>
-      isEn ? 'Not exposed (no IPv6 leak)' : 'Недоступен (утечки IPv6 нет)';
+  String get leakIpv6Title => isEn ? 'External IPv6' : 'Внешний IPv6';
   String get leakIpv6LeakWarn => isEn
-      ? 'IPv6 is exposed despite IPv6 disabled!'
-      : 'Обнаружен IPv6 при выключенной политике IPv6!';
-  String get leakDnsTitle => isEn
-      ? 'DNS resolver (edns.ip-api.com)'
-      : 'DNS-резолвер (edns.ip-api.com)';
-  String get leakAuditTitle =>
-      isEn ? 'Local protection audit' : 'Аудит локальной защиты';
-  String get leakOpenWebRtc =>
-      isEn ? 'Check WebRTC (ipleak.net)' : 'Проверить WebRTC (ipleak.net)';
-  String get leakRecheck => isEn ? 'Re-check' : 'Повторить';
-  String get leakFailed =>
-      isEn ? 'Blocked or unreachable' : 'Заблокировано или недоступно';
+      ? 'An IPv6 address was visible despite the IPv4-only setting.'
+      : 'Сервис видит IPv6, хотя в настройках выбран только IPv4.';
+  String get leakIpv6Unknown => isEn
+      ? 'This does not confirm that IPv6 is blocked.'
+      : 'Блокировку IPv6 подтвердить не удалось.';
+  String get leakDnsTitle => isEn ? 'DNS servers' : 'DNS-серверы';
+  String get leakDnsMismatch => isEn
+      ? 'The DNS server and external IPv4 appear in different countries. This alone does not prove a leak.'
+      : 'Страны DNS-сервера и внешнего IPv4 различаются. Этого недостаточно, чтобы подтвердить утечку.';
+  String get leakEdnsMismatch => isEn
+      ? 'The EDNS subnet differs from the external IPv4 network.'
+      : 'Подсеть EDNS отличается от сети внешнего IPv4.';
+  String get leakRouteSystem => isEn
+      ? 'The check used system routing. The path through the tunnel is unverified.'
+      : 'Запросы прошли по системным маршрутам. Прохождение через туннель не подтверждено.';
+  String get leakRouteProxy => isEn
+      ? 'This check uses the local proxy. Other apps may take a different route.'
+      : 'Проверка через локальный прокси. Другие приложения могут использовать другой маршрут.';
+  String get leakDisconnected => isEn
+      ? 'tros was disconnected during this check.'
+      : 'Во время проверки tros был отключён.';
+  String get leakAuditTitle => isEn ? 'Routing settings' : 'Настройки маршрутизации';
+  String get leakDirectDefault => isEn ? 'Direct by default' : 'По умолчанию напрямую';
+  String get leakDirectRu => isEn ? 'Russian sites go direct' : 'Сайты РФ напрямую';
+  String get leakDirectMicrosoft => isEn ? 'Microsoft services go direct' : 'Службы Microsoft напрямую';
+  String get leakBlockingActive => isEn ? 'Kill Switch filters active' : 'Фильтры Kill Switch активны';
+  String get leakBlockingUnknown => isEn ? 'Kill Switch filters unconfirmed' : 'Работа фильтров Kill Switch не подтверждена';
+  String get leakBlockingOff => isEn ? 'Kill Switch off' : 'Kill Switch выключен';
+  String get leakOpenWebRtc => isEn ? 'WebRTC on ipleak.net' : 'WebRTC на ipleak.net';
+  String get leakRecheck => isEn ? 'Recheck' : 'Повторить';
+  String get leakFailed => isEn ? 'No data' : 'Нет данных';
+  String get leakTimeout => isEn ? 'Request timed out' : 'Истекло время ожидания';
+  String get leakInvalid => isEn ? 'Invalid response' : 'Некорректный ответ';
+  String get leakRetry => isEn
+      ? 'Check incomplete. Retry once the connection is stable.'
+      : 'Проверка прервана. Повторите её, когда соединение будет стабильным.';
 
   // Inbounds sub-page (Hiddify 6.0 parity + LAN connection helper + port checker)
   String get inbServiceModeTitle => isEn ? 'Service mode' : 'Режим службы';
@@ -1450,7 +1472,7 @@ class TrosStrings {
   // Flutter supplies the pubspec version without the build number.
   static const String appVersion = String.fromEnvironment(
     'TROS_UPDATE_VERSION',
-    defaultValue: appBuildName ?? '0.2.1-beta',
+    defaultValue: appBuildName ?? '0.2.2-beta',
   );
   String get versionLabel =>
       appVersion.replaceFirst('-beta', isEn ? ' beta' : ' бета');
@@ -1474,8 +1496,6 @@ class TrosStrings {
       isEn ? 'Rule databases (.srs) updated.' : 'Базы правил (.srs) обновлены.';
   String ruleSetsErrorMsg(String err) =>
       isEn ? 'Database update error: $err' : 'Ошибка обновления баз: $err';
-  String get openWorkDirRow =>
-      isEn ? 'Open working directory' : 'Открыть рабочую папку';
   String get copyIssueReportRow =>
       isEn ? 'Copy diagnostic report' : 'Скопировать отчёт о проблеме';
   String get copyIssueReportSub => isEn

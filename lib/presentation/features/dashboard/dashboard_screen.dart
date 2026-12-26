@@ -8,7 +8,6 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../app/l10n.dart';
 import '../../../app/providers.dart';
-import '../../../app/windows_setup.dart';
 import '../../../domain/models/app_settings.dart';
 import '../../../domain/models/auto_select_config.dart';
 import '../../../domain/models/chain_config.dart';
@@ -212,7 +211,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
   Widget build(BuildContext context) {
     final ctrl = ref.read(trosProvider.notifier);
     final skipped = ref.watch(
-      trosProvider.select((s) => s.setupGate == SetupGate.skipped),
+      trosProvider.select((s) => s.setupPending),
     );
     final p = context.mono;
     final str = TrosStrings.of(context);
@@ -2112,6 +2111,7 @@ class _ConnectionInspectorDialog extends ConsumerWidget {
     final p = context.mono;
     final str = TrosStrings.of(context);
     final ctrl = ref.read(trosProvider.notifier);
+    ref.watch(connectionDetailsProvider);
     final (settings, selectedProfile, runtime, externalIp, isCheckingIp) = ref
         .watch(
           trosProvider.select(

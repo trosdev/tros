@@ -200,7 +200,7 @@ $recentLogs
                 ),
                 if (Platform.isWindows && coresDirectory.isNotEmpty)
                   _AboutActionRow(
-                    title: str.openWorkDirRow,
+                    title: str.openCoresFolder,
                     subtitle: coresDirectory,
                     trailingIcon: Icons.folder_outlined,
                     onTap: () {

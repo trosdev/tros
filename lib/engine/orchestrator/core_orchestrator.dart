@@ -48,6 +48,7 @@ class CoreOrchestrator {
     required this.onLog,
     CoreProcessRunner? runner,
     WindowsServiceClient? serviceClient,
+    CoreTelemetryClient? telemetry,
     this.customCoresDir,
     this.customRuntimeRootDir,
     this.customRuleSetsDir,
@@ -55,7 +56,8 @@ class CoreOrchestrator {
     this.winTunSettleDelay = const Duration(milliseconds: 450),
   })  : _runner = runner ??
             (Platform.isWindows ? WindowsCoreRunner() : AndroidCoreRunner()),
-        _serviceClient = serviceClient ?? WindowsServiceClient() {
+        _serviceClient = serviceClient ?? WindowsServiceClient(),
+        _telemetry = telemetry ?? CoreTelemetryClient() {
     _bindRunnerStreams();
   }
 
@@ -74,7 +76,7 @@ class CoreOrchestrator {
   final String? customRuleSetsDir;
   final bool enableSystemProxy;
   final Duration winTunSettleDelay;
-  final CoreTelemetryClient _telemetry = CoreTelemetryClient();
+  final CoreTelemetryClient _telemetry;
   final RuleSetService _ruleSetService = RuleSetService();
   RuleSetPaths _cachedRuleSets = const RuleSetPaths();
   List<CoreBinaryStatus>? _cachedBinaries;
@@ -401,14 +403,17 @@ class CoreOrchestrator {
   /// Installs/updates an official core binary directly into admin-protected
   /// `C:\ProgramData\tros\cores` through `tros-service.exe` (0 UAC prompts).
   Future<TrosServiceInstallResult> installCoreViaService(
-    VpnCoreType coreType,
-  ) async {
+    VpnCoreType coreType, {
+    Future<void>? cancelled,
+    bool wintunOnly = false,
+  }) async {
+    final target = wintunOnly ? 'wintun' : coreType.id;
     _log(
       'CORES',
       LogLevel.info,
-      'Установка доверенного ядра ${coreType.badge} через TrosVpnService в ${trustedServiceCoresDirectory()}...',
+      'Установка $target через TrosVpnService в ${trustedServiceCoresDirectory()}...',
     );
-    final res = await _serviceClient.installCore(coreType.id);
+    final res = await _serviceClient.installCore(target, cancelled: cancelled);
     _cachedBinaries = null;
     return res;
   }
@@ -803,15 +808,17 @@ class CoreOrchestrator {
         }
       }
 
+      final missingWintun = Platform.isWindows && type == VpnCoreType.mihomo &&
+          found != null && !File(p.join(p.dirname(found), 'wintun.dll')).existsSync();
       return CoreBinaryStatus(
         coreType: type,
         expectedFileName: fileNames.first,
         resolvedPath: found,
         versionText: versionText,
+        missingWintun: missingWintun,
         readyForService: !Platform.isWindows || (found != null &&
             isPathTrustedForService(found, type) &&
-            (type != VpnCoreType.mihomo ||
-                File(p.join(p.dirname(found), 'wintun.dll')).existsSync()) &&
+            !missingWintun &&
             (type != VpnCoreType.amneziaWg ||
                 p.basename(found).toLowerCase() == 'amneziawg.exe')),
       );
@@ -820,6 +827,29 @@ class CoreOrchestrator {
     return results;
   }
 
+  // Explorer should open the actual installation, not the writable fallback.
+  // AmneziaWG has its own installer and a separate per-core folder link.
+  Future<String> coresFolder(
+    List<CoreBinaryStatus> binaries,
+    TrosServiceStatus service,
+  ) async {
+    if (customCoresDir != null || !Platform.isWindows) {
+      return getCoresInstallDirectory();
+    }
+    final trusted = trustedServiceCoresDirectory();
+    final folders = binaries
+        .where((b) => b.isInstalled && b.coreType != VpnCoreType.amneziaWg)
+        .map((b) => p.dirname(b.resolvedPath!));
+    if (folders.any((dir) => p.equals(dir, trusted))) return trusted;
+    if (folders.isNotEmpty) return folders.first;
+    if (service.reachable && service.supportsCoreInstall &&
+        await Directory(trusted).exists()) {
+      return trusted;
+    }
+    return getCoresInstallDirectory();
+  }
+
+  /// Unprivileged downloads must never write to the service's trusted folder.
   Future<String> getCoresInstallDirectory() async {
     if (customCoresDir != null) {
       final dir = Directory(customCoresDir!);
@@ -1502,7 +1532,9 @@ class CoreOrchestrator {
       xrayAssetDir: _cachedRuleSets.xrayAssetDir,
     );
     if (!paths.hasBinary) {
-      final coresDir = await getCoresInstallDirectory();
+      final coresDir = await coresFolder(
+        effectiveBins, svcHealth ?? const TrosServiceStatus(),
+      );
       final msg =
           'Бинарник ${resolvedCore.badge} не найден. Скачайте ядро в Настройках или проверьте $coresDir.';
       _log('ORCHESTRATOR', LogLevel.error, msg);

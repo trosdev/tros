@@ -67,15 +67,15 @@ type githubAsset struct {
 }
 
 type CoreInstaller struct {
-	mu      sync.Mutex
-	manager *CoreManager
-	httpCli *http.Client
-	destDir string // defaults to trustedCoresDir()
+	mu          sync.Mutex
+	manager     *CoreManager
+	httpCli     *http.Client
+	idleTimeout time.Duration
+	destDir     string // defaults to trustedCoresDir()
 }
 
 func NewCoreInstaller(manager *CoreManager) *CoreInstaller {
 	cli := &http.Client{
-		Timeout: 4 * time.Minute,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 6 {
 				return errors.New("too many redirects")
@@ -87,10 +87,51 @@ func NewCoreInstaller(manager *CoreManager) *CoreInstaller {
 		},
 	}
 	return &CoreInstaller{
-		manager: manager,
-		httpCli: cli,
-		destDir: trustedCoresDir(),
+		manager:     manager,
+		httpCli:     cli,
+		idleTimeout: 15 * time.Second,
+		destDir:     trustedCoresDir(),
 	}
+}
+
+// Bound a stalled handshake or body, but let a progressing transfer run
+// until the overall deadline. Closing the IPC socket also cancels this request.
+type installBody struct {
+	io.ReadCloser
+	timer   *time.Timer
+	timeout time.Duration
+	cancel  context.CancelFunc
+}
+
+func (b *installBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.timer.Reset(b.timeout)
+	}
+	return n, err
+}
+
+func (b *installBody) Close() error {
+	b.timer.Stop()
+	defer b.cancel()
+	return b.ReadCloser.Close()
+}
+
+func (ci *CoreInstaller) fetch(req *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithCancelCause(req.Context())
+	timer := time.AfterFunc(ci.idleTimeout, func() { cancel(context.DeadlineExceeded) })
+	resp, err := ci.httpCli.Do(req.WithContext(ctx))
+	if err != nil {
+		timer.Stop()
+		if cause := context.Cause(ctx); cause != nil {
+			err = cause
+		}
+		cancel(nil)
+		return nil, err
+	}
+	timer.Reset(ci.idleTimeout)
+	resp.Body = &installBody{resp.Body, timer, ci.idleTimeout, func() { cancel(nil) }}
+	return resp, nil
 }
 
 func isAllowedDownloadURL(u *url.URL) bool {
@@ -121,8 +162,15 @@ func (ci *CoreInstaller) Install(ctx context.Context, coreType string) (InstallC
 		return InstallCoreResponse{}, forbiddenf("unsupported install coreType %q", coreType)
 	}
 
-	ci.mu.Lock()
+	if !ci.mu.TryLock() {
+		return InstallCoreResponse{}, errors.New("another core installation is in progress")
+	}
 	defer ci.mu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return InstallCoreResponse{}, err
+	}
 
 	dir := ci.targetDir()
 	if strings.EqualFold(filepath.Clean(dir), filepath.Clean(trustedCoresDir())) {
@@ -196,6 +244,9 @@ func (ci *CoreInstaller) installWintun(ctx context.Context, dir string) (Install
 	}
 
 	dstDll := filepath.Join(dir, "wintun.dll")
+	if err := ctx.Err(); err != nil {
+		return InstallCoreResponse{}, err
+	}
 	if err := installFileAtomically(dllTmp, dstDll); err != nil {
 		return InstallCoreResponse{}, fmt.Errorf("install wintun.dll: %w", err)
 	}
@@ -382,6 +433,9 @@ func (ci *CoreInstaller) installGitHubCore(ctx context.Context, core string, dir
 	}
 
 	destExe := filepath.Join(dir, exeName)
+	if err := ctx.Err(); err != nil {
+		return InstallCoreResponse{}, err
+	}
 	if err := installFileAtomically(exeTmp, destExe); err != nil {
 		return InstallCoreResponse{}, fmt.Errorf("install %s: %w", exeName, err)
 	}
@@ -431,7 +485,7 @@ func (ci *CoreInstaller) fetchGitHubLatestRelease(ctx context.Context, repo stri
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "tros-service/"+ServiceVersion)
 
-	resp, err := ci.httpCli.Do(req)
+	resp, err := ci.fetch(req)
 	if err != nil {
 		return githubRelease{}, err
 	}
@@ -550,7 +604,7 @@ func (ci *CoreInstaller) downloadSmallText(ctx context.Context, rawURL string) (
 		return "", err
 	}
 	req.Header.Set("User-Agent", "tros-service/"+ServiceVersion)
-	resp, err := ci.httpCli.Do(req)
+	resp, err := ci.fetch(req)
 	if err != nil {
 		return "", err
 	}
@@ -576,7 +630,7 @@ func (ci *CoreInstaller) downloadAndHash(ctx context.Context, rawURL string, dst
 	}
 	req.Header.Set("User-Agent", "tros-service/"+ServiceVersion)
 
-	resp, err := ci.httpCli.Do(req)
+	resp, err := ci.fetch(req)
 	if err != nil {
 		return "", err
 	}

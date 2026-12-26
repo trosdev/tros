@@ -20,6 +20,8 @@ typedef ConnectionsCallback = void Function(List<ActiveConnection> connections);
 /// - AmneziaWG:
 ///   * Live `awg show <tunnel> transfer` delta via `tros-service` `/awg/transfer`
 class CoreTelemetryClient {
+  CoreTelemetryClient({this._connectionsVisible = true});
+
   WebSocket? _ws;
   StreamSubscription<dynamic>? _wsSub;
   HttpClient? _wsHttpClient;
@@ -29,6 +31,8 @@ class CoreTelemetryClient {
   HttpClient? _httpClient;
   Timer? _pollTimer;
   Timer? _connTimer;
+  Future<void> Function()? _refreshConnections;
+  bool _connectionsVisible;
   bool _stopped = false;
   bool _pollInFlight = false;
   bool _connPollInFlight = false;
@@ -52,7 +56,29 @@ class CoreTelemetryClient {
   /// Pauses non-essential polling (like `/connections` JSON decoding) when
   /// the window is minimized to tray so idle CPU drops to ~0%.
   void setUiVisible(bool visible) {
+    if (visible == _uiVisible) return;
     _uiVisible = visible;
+    _syncConnectionPolling();
+  }
+
+  /// Demand for /connections is separate from the lightweight /traffic
+  /// stream, which must keep accumulating counters even in the tray.
+  void setConnectionsVisible(bool visible) {
+    if (visible == _connectionsVisible) return;
+    _connectionsVisible = visible;
+    _syncConnectionPolling();
+  }
+
+  void _syncConnectionPolling() {
+    _connTimer?.cancel();
+    _connTimer = null;
+    final poll = _refreshConnections;
+    if (_stopped || !_uiVisible || !_connectionsVisible || poll == null) return;
+    _connTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => unawaited(poll()),
+    );
+    unawaited(poll());
   }
 
   Future<void> start({
@@ -177,35 +203,45 @@ class CoreTelemetryClient {
     String? secret,
   }) {
     final bearer = ClashApiAuth.bearerHeader(secret);
-    _connTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
-      // Skip polling completely while minimized to tray!
-      if (_stopped || !_uiVisible || _connPollInFlight) return;
+    final generation = _sessionGen;
+    bool current() => !_stopped && _sessionGen == generation && _connTimer != null;
+    _refreshConnections = () async {
+      if (!current() || _connPollInFlight) return;
       _connPollInFlight = true;
       try {
         final req = await _http()
             .getUrl(Uri.parse('http://127.0.0.1:$controlPort/connections'))
             .timeout(const Duration(seconds: 2));
+        if (!current()) {
+          req.abort();
+          return;
+        }
         if (bearer != null) {
           req.headers.set(HttpHeaders.authorizationHeader, bearer);
         }
         final resp = await req.close().timeout(const Duration(seconds: 2));
-        if (_stopped || resp.statusCode != 200) {
-          await resp.drain<void>();
+        if (!current() || resp.statusCode != 200) {
+          await resp.drain<void>().timeout(const Duration(seconds: 2));
           return;
         }
-        final body = await resp.transform(utf8.decoder).join();
+        final body = await resp
+            .timeout(const Duration(seconds: 2))
+            .transform(utf8.decoder)
+            .join();
+        if (!current()) return;
         final map = jsonDecode(body) as Map<String, dynamic>;
         final rawList = map['connections'] as List<dynamic>? ?? const [];
         final parsed = rawList
             .whereType<Map<String, dynamic>>()
             .map(ActiveConnection.fromClashJson)
             .toList();
-        if (!_stopped) onConnections(parsed);
+        onConnections(parsed);
       } catch (_) {
       } finally {
-        _connPollInFlight = false;
+        if (_sessionGen == generation) _connPollInFlight = false;
       }
-    });
+    };
+    _syncConnectionPolling();
   }
 
   Future<bool> closeAllClashConnections(
@@ -286,6 +322,8 @@ class CoreTelemetryClient {
     _wsReconnectTimer = null;
     _pollTimer?.cancel();
     _pollTimer = null;
+    _refreshConnections = null;
+    _connPollInFlight = false;
     _connTimer?.cancel();
     _connTimer = null;
     await _wsSub?.cancel();

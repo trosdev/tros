@@ -78,6 +78,16 @@ class VpnRuntimeState {
   final bool isLivePoolActive;
   final String? errorMessage;
 
+  // Traffic counters and latency change without invalidating a network check.
+  Record get sessionKey => (
+    phase,
+    activeProfileId,
+    activeCore,
+    activeMode,
+    connectedAt,
+    activePid,
+  );
+
   VpnRuntimeState copyWith({
     VpnPhase? phase,
     String? activeProfileId,

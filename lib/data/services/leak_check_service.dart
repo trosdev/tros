@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
 import '../../domain/models/app_settings.dart';
+import '../../domain/models/routing_rule.dart';
 import '../../engine/platform/windows/windows_service_client.dart';
 import 'ip_check_service.dart';
 
@@ -28,6 +30,22 @@ class FirewallCheckSnapshot {
       (osOutboundBlocked && trosRulesDetected);
 }
 
+enum ProbeFailure { timeout, invalidResponse, unavailable }
+
+class DnsResolver {
+  const DnsResolver({
+    required this.ip,
+    this.geo = '',
+    this.countryCode = '',
+    this.asn = '',
+  });
+
+  final String ip;
+  final String geo;
+  final String countryCode;
+  final String asn;
+}
+
 class DnsLeakInfo {
   const DnsLeakInfo({
     required this.dnsIp,
@@ -36,7 +54,7 @@ class DnsLeakInfo {
     this.ednsGeo = '',
     this.countryCode = '',
     this.asn = '',
-    this.resolvers = const [],
+    this.additionalResolvers = const [],
   });
 
   final String dnsIp;
@@ -45,7 +63,19 @@ class DnsLeakInfo {
   final String ednsGeo;
   final String countryCode;
   final String asn;
-  final List<String> resolvers;
+  final List<DnsResolver> additionalResolvers;
+
+  Iterable<DnsResolver> get servers sync* {
+    yield DnsResolver(
+      ip: dnsIp,
+      geo: dnsGeo,
+      countryCode: countryCode,
+      asn: asn,
+    );
+    yield* additionalResolvers;
+  }
+
+  List<String> get resolvers => [for (final server in servers) server.ip];
 }
 
 class LeakCheckReport {
@@ -55,13 +85,16 @@ class LeakCheckReport {
     this.ipv4,
     this.ipv4Error,
     this.ipv6Address,
-    this.ipv6Blocked = true,
+    this.ipv6Error,
+    this.usedLocalProxy = false,
     this.dns,
     this.dnsError,
     required this.firewall,
     required this.effectiveTunMode,
     required this.effectiveStrictRoute,
     required this.effectiveBypassRu,
+    this.effectiveBypassMicrosoft = false,
+    this.defaultDirect = false,
     required this.killSwitchEnabled,
     required this.ipv6Policy,
     this.baselineCountryCode,
@@ -70,26 +103,29 @@ class LeakCheckReport {
   final DateTime checkedAt;
   final bool vpnConnected;
   final ExternalIpInfo? ipv4;
-  final String? ipv4Error;
+  final ProbeFailure? ipv4Error;
   final String? ipv6Address;
-  final bool ipv6Blocked;
+  final ProbeFailure? ipv6Error;
+  final bool usedLocalProxy;
   final DnsLeakInfo? dns;
-  final String? dnsError;
+  final ProbeFailure? dnsError;
   final FirewallCheckSnapshot firewall;
   final bool effectiveTunMode;
   final bool effectiveStrictRoute;
   final bool effectiveBypassRu;
+  final bool effectiveBypassMicrosoft;
+  final bool defaultDirect;
   final bool killSwitchEnabled;
   final Ipv6Mode ipv6Policy;
   final String? baselineCountryCode;
 
-  /// Heuristic warning: when the tunnel is active, IPv6 is set to disable, yet an
-  /// IPv6 address was still reachable externally.
+  // A proxy can reach IPv6 on its own. Its address doesn't show whether
+  // Windows sent any IPv6 traffic outside the tunnel.
   bool get hasIpv6Leak =>
       vpnConnected &&
+      !usedLocalProxy &&
       ipv6Policy == Ipv6Mode.disable &&
-      ipv6Address != null &&
-      ipv6Address!.isNotEmpty;
+      ipv6Address != null;
 
   static const _publicAnycastResolverKeywords = <String>[
     'cloudflare',
@@ -106,55 +142,38 @@ class LeakCheckReport {
     'pch',
   ];
 
-  /// Heuristic DNS leak detector comparing the detected DNS resolver's country /
-  /// ASN / EDNS subnet against the exit IPv4 and optional pre-connection baseline.
-  /// Allows legitimate global Anycast DoH/DoT resolvers (Cloudflare, Google,
-  /// Quad9, AdGuard, NextDNS, etc.) whose PoP may sit in a neighboring country.
-  bool get hasDnsLeak {
-    if (!vpnConnected || dns == null || ipv4 == null) return false;
-    final info = dns!;
-    if (info.dnsIp.isEmpty) return false;
-
-    final vpnCc = ipv4!.countryCode.trim().toUpperCase();
-    final dnsCc = info.countryCode.trim().toUpperCase();
-    final resolverMeta = '${info.asn} ${info.dnsGeo}'.toLowerCase();
-    final isPublicAnycast = _publicAnycastResolverKeywords.any(
-      resolverMeta.contains,
-    );
-
-    // 1. EDNS Client Subnet leak: EDNS IP differs from the exit IP and geo differs.
-    if (info.ednsIp.isNotEmpty &&
-        ipv4!.ip.isNotEmpty &&
-        !info.ednsIp.startsWith(ipv4!.ip.split('.').take(3).join('.'))) {
-      final ednsGeoLow = info.ednsGeo.toLowerCase();
-      final vpnCountryLow = ipv4!.country.toLowerCase();
-      if (ednsGeoLow.isNotEmpty &&
-          vpnCountryLow.isNotEmpty &&
-          !ednsGeoLow.contains(vpnCountryLow)) {
-        return true;
-      }
+  /// These are review hints, never proof that a query bypassed the tunnel.
+  bool resolverNeedsReview(DnsResolver resolver) {
+    if (!vpnConnected || ipv4 == null) return false;
+    final exit = ipv4!.countryCode.trim().toUpperCase();
+    final country = resolver.countryCode.trim().toUpperCase();
+    if (exit.length != 2 || country.length != 2 || country == exit) {
+      return false;
     }
-
-    // 2. Resolver matches the original local country while the exit is elsewhere.
-    final baseCc = baselineCountryCode?.trim().toUpperCase() ?? '';
-    if (baseCc.isNotEmpty &&
-        vpnCc.isNotEmpty &&
-        dnsCc.isNotEmpty &&
-        vpnCc != baseCc &&
-        dnsCc == baseCc) {
-      return true;
-    }
-
-    // 3. Non-Anycast (ISP) DNS resolver resides in a different country than the exit node.
-    if (!isPublicAnycast &&
-        vpnCc.isNotEmpty &&
-        dnsCc.isNotEmpty &&
-        dnsCc != vpnCc) {
-      return true;
-    }
-
-    return false;
+    if (country == baselineCountryCode?.trim().toUpperCase()) return true;
+    final meta = '${resolver.asn} ${resolver.geo}'.toLowerCase();
+    return !_publicAnycastResolverKeywords.any(meta.contains);
   }
+
+  bool get ednsNeedsReview {
+    final info = dns;
+    final exit = ipv4;
+    if (!vpnConnected || info == null || exit == null) return false;
+    final country = exit.country.trim().toLowerCase();
+    final geo = info.ednsGeo.trim().toLowerCase();
+    final subnet = IpCheckService.parseAddress(
+      info.ednsIp.split('/').first,
+      family: InternetAddressType.IPv4,
+    );
+    return subnet != null &&
+        country.isNotEmpty &&
+        geo.isNotEmpty &&
+        !geo.contains(country) &&
+        !subnet.startsWith('${exit.ip.split('.').take(3).join('.')}.');
+  }
+
+  bool get hasDnsLeak =>
+      ednsNeedsReview || (dns?.servers.any(resolverNeedsReview) ?? false);
 }
 
 /// Real Windows Firewall state inspector + built-in IPv4 / IPv6 / DNS leak test.
@@ -172,8 +191,8 @@ class LeakCheckService {
       final items = decoded is List
           ? decoded.whereType<Map<String, dynamic>>()
           : (decoded is Map<String, dynamic>
-              ? <Map<String, dynamic>>[decoded]
-              : const Iterable<Map<String, dynamic>>.empty());
+                ? <Map<String, dynamic>>[decoded]
+                : const Iterable<Map<String, dynamic>>.empty());
       for (final item in items) {
         final action = item['DefaultOutboundAction'];
         if (action is num && action.toInt() == 4) return true;
@@ -197,8 +216,8 @@ class LeakCheckService {
   static DnsLeakInfo? parseEdnsResponse(Map<String, dynamic> map) {
     final dns = map['dns'];
     if (dns is! Map) return null;
-    final dnsIp = (dns['ip'] ?? '').toString().trim();
-    if (dnsIp.isEmpty) return null;
+    final dnsIp = IpCheckService.parseAddress(dns['ip']);
+    if (dnsIp == null) return null;
     final dnsGeo = (dns['geo'] ?? '').toString().trim();
     final edns = map['edns'];
     String ednsIp = '';
@@ -215,34 +234,46 @@ class LeakCheckService {
     );
   }
 
-  /// Parses HTTPS `https://bash.ws/dnsleak/test/<id>?json` response array.
+  static String? parseIpv6Response(Object? value) => value is Map
+      ? IpCheckService.parseAddress(
+          value['ip'],
+          family: InternetAddressType.IPv6,
+        )
+      : null;
+
+  /// Keep resolver metadata together. A valid first result says nothing
+  /// about subsequent resolvers used during the same test.
   static DnsLeakInfo? parseBashWsDnsLeakResponse(List<dynamic> list) {
-    final dnsEntries = list
-        .whereType<Map<String, dynamic>>()
-        .where((e) => (e['type']?.toString().toLowerCase() ?? '') == 'dns')
-        .toList();
-    if (dnsEntries.isEmpty) return null;
-    final primary = dnsEntries.first;
-    final ip = (primary['ip'] ?? '').toString().trim();
-    if (ip.isEmpty) return null;
-    final cc = (primary['country'] ?? '').toString().trim().toUpperCase();
-    final countryName = (primary['country_name'] ?? '').toString().trim();
-    final asn = (primary['asn'] ?? '').toString().trim();
-    final geo = [
-      if (countryName.isNotEmpty) countryName else if (cc.isNotEmpty) cc,
-      if (asn.isNotEmpty) asn,
-    ].join(' - ');
-    final allIps = dnsEntries
-        .map((e) => (e['ip'] ?? '').toString().trim())
-        .where((s) => s.isNotEmpty)
-        .toSet()
-        .toList();
+    final servers = <String, DnsResolver>{};
+    for (final entry in list.whereType<Map>()) {
+      if (entry['type']?.toString().trim().toLowerCase() != 'dns') continue;
+      final ip = IpCheckService.parseAddress(entry['ip']);
+      if (ip == null) continue;
+      final cc = (entry['country'] ?? '').toString().trim().toUpperCase();
+      final country = (entry['country_name'] ?? '').toString().trim();
+      final asn = (entry['asn'] ?? '').toString().trim();
+      final existing = servers[ip];
+      if (existing != null && (existing.countryCode.isNotEmpty || cc.isEmpty)) {
+        continue;
+      }
+      servers[ip] = DnsResolver(
+        ip: ip,
+        geo: [
+          if (country.isNotEmpty) country else if (cc.isNotEmpty) cc,
+          if (asn.isNotEmpty) asn,
+        ].join(' · '),
+        countryCode: cc,
+        asn: asn,
+      );
+    }
+    if (servers.isEmpty) return null;
+    final primary = servers.values.first;
     return DnsLeakInfo(
-      dnsIp: ip,
-      dnsGeo: geo,
-      countryCode: cc,
-      asn: asn,
-      resolvers: allIps,
+      dnsIp: primary.ip,
+      dnsGeo: primary.geo,
+      countryCode: primary.countryCode,
+      asn: primary.asn,
+      additionalResolvers: List.unmodifiable(servers.values.skip(1)),
     );
   }
 
@@ -258,19 +289,15 @@ class LeakCheckService {
     if (Platform.isWindows) {
       var usedPowerShell = false;
       try {
-        final psRes = await Process.run(
-          'powershell',
-          [
-            '-NoProfile',
-            '-NonInteractive',
-            '-Command',
-            r'[Console]::OutputEncoding = [Text.Encoding]::UTF8; '
-                r'$p = @(Get-NetFirewallProfile -ErrorAction Stop | Select-Object Name,Enabled,DefaultOutboundAction); '
-                r'$r = @(Get-NetFirewallRule -DisplayName "tros-ks-allow-loopback-v4" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty DisplayName); '
-                r'@{ profiles = $p; hasRule = ($r.Count -gt 0) } | ConvertTo-Json -Depth 3 -Compress',
-          ],
-          stdoutEncoding: utf8,
-        ).timeout(const Duration(seconds: 6));
+        final psRes = await Process.run('powershell', [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          r'[Console]::OutputEncoding = [Text.Encoding]::UTF8; '
+              r'$p = @(Get-NetFirewallProfile -ErrorAction Stop | Select-Object Name,Enabled,DefaultOutboundAction); '
+              r'$r = @(Get-NetFirewallRule -DisplayName "tros-ks-allow-loopback-v4" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty DisplayName); '
+              r'@{ profiles = $p; hasRule = ($r.Count -gt 0) } | ConvertTo-Json -Depth 3 -Compress',
+        ], stdoutEncoding: utf8).timeout(const Duration(seconds: 6));
 
         if (psRes.exitCode == 0) {
           final out = psRes.stdout.toString().trim();
@@ -290,27 +317,26 @@ class LeakCheckService {
 
       if (!usedPowerShell) {
         try {
-          final profRes = await Process.run(
-            'netsh',
-            ['advfirewall', 'show', 'allprofiles'],
-          ).timeout(const Duration(seconds: 4));
+          final profRes = await Process.run('netsh', [
+            'advfirewall',
+            'show',
+            'allprofiles',
+          ]).timeout(const Duration(seconds: 4));
           if (profRes.exitCode == 0) {
             osBlocked = parseNetshOutboundBlocked(profRes.stdout.toString());
           }
         } catch (_) {}
 
         try {
-          final ruleRes = await Process.run(
-            'netsh',
-            [
-              'advfirewall',
-              'firewall',
-              'show',
-              'rule',
-              'name=tros-ks-allow-loopback-v4',
-            ],
-          ).timeout(const Duration(seconds: 4));
-          rulesFound = ruleRes.exitCode == 0 &&
+          final ruleRes = await Process.run('netsh', [
+            'advfirewall',
+            'firewall',
+            'show',
+            'rule',
+            'name=tros-ks-allow-loopback-v4',
+          ]).timeout(const Duration(seconds: 4));
+          rulesFound =
+              ruleRes.exitCode == 0 &&
               ruleRes.stdout.toString().toLowerCase().contains('tros-ks-allow');
         } catch (_) {}
       }
@@ -326,219 +352,121 @@ class LeakCheckService {
     );
   }
 
-  /// Runs a complete leak diagnostic: IPv4 + IPv6 + real DNS resolver
-  /// (`<rand>.edns.ip-api.com/json`) + local Firewall/TUN/Routing audit.
   static Future<LeakCheckReport> runLeakTest({
+    required IpCheckService session,
     required AppSettings settings,
-    required TrosServiceStatus serviceStatus,
+    required Future<FirewallCheckSnapshot> firewallCheck,
     required bool vpnConnected,
-    int? localHttpProxyPort,
-    String? proxyUsername,
-    String? proxyPassword,
-    bool assumeViaTunnel = false,
+    required List<RoutingRule> rules,
   }) async {
     final eff = settings.effectiveForCore;
+    final ruleMode = eff.routingMode == RoutingMode.rule && !eff.killSwitch;
+    bool usesDirectRule(String key, {bool fallback = false}) {
+      if (!ruleMode) return false;
+      final rule = rules.where((r) => r.builtInKey == key).firstOrNull;
+      return rule?.enabled ?? fallback;
+    }
 
-    final ipv4Future = _checkIpv4(
-      localHttpProxyPort: localHttpProxyPort,
-      proxyUsername: proxyUsername,
-      proxyPassword: proxyPassword,
-      assumeViaTunnel: assumeViaTunnel,
-    );
-    final ipv6Future = _checkIpv6(
-      localHttpProxyPort: localHttpProxyPort,
-      proxyUsername: proxyUsername,
-      proxyPassword: proxyPassword,
-    );
-    final dnsFuture = _checkDnsLeak(
-      localHttpProxyPort: localHttpProxyPort,
-      proxyUsername: proxyUsername,
-      proxyPassword: proxyPassword,
-    );
-    final fwFuture = checkFirewallStatus(serviceStatus: serviceStatus);
-
-    final ipv4Res = await ipv4Future;
-    final ipv6Addr = await ipv6Future;
-    final dnsRes = await dnsFuture;
-    final fw = await fwFuture;
+    final (ipv4, ipv6, dns, firewall) = await (
+      _probe(() => session.check(ipv4Only: true)),
+      _probe(
+        () async => parseIpv6Response(
+          await session.fetchJson(
+            'https://api6.ipify.org?format=json',
+            timeout: const Duration(seconds: 4),
+          ),
+        ),
+      ),
+      _probe(() => _checkDnsLeak(session)),
+      firewallCheck,
+    ).wait;
 
     return LeakCheckReport(
       checkedAt: DateTime.now(),
       vpnConnected: vpnConnected,
-      ipv4: ipv4Res.$1,
-      ipv4Error: ipv4Res.$2,
-      ipv6Address: ipv6Addr,
-      ipv6Blocked: ipv6Addr == null || ipv6Addr.isEmpty,
-      dns: dnsRes.$1,
-      dnsError: dnsRes.$2,
-      firewall: fw,
+      ipv4: ipv4.$1,
+      ipv4Error: ipv4.$2,
+      ipv6Address: ipv6.$1,
+      ipv6Error: ipv6.$2,
+      usedLocalProxy: session.viaProxy,
+      dns: dns.$1,
+      dnsError: dns.$2,
+      firewall: firewall,
       effectiveTunMode: eff.connectionMode == ConnectionMode.tun,
       effectiveStrictRoute: eff.strictRoute,
-      effectiveBypassRu: eff.bypassRu,
+      effectiveBypassRu: usesDirectRule(
+        BuiltInRuleKeys.ru,
+        fallback: eff.bypassRu,
+      ),
+      effectiveBypassMicrosoft: usesDirectRule(BuiltInRuleKeys.microsoft),
+      defaultDirect:
+          eff.routingMode == RoutingMode.direct ||
+          (ruleMode && eff.hasIncludeSplitTunnel),
       killSwitchEnabled: settings.killSwitch,
-      ipv6Policy: settings.ipv6Mode,
+      ipv6Policy: eff.ipv6Mode,
     );
   }
 
-  static Future<(ExternalIpInfo?, String?)> _checkIpv4({
-    int? localHttpProxyPort,
-    String? proxyUsername,
-    String? proxyPassword,
-    required bool assumeViaTunnel,
-  }) async {
+  static Future<(T?, ProbeFailure?)> _probe<T>(
+    Future<T?> Function() run,
+  ) async {
     try {
-      final info = await IpCheckService.check(
-        localHttpProxyPort: localHttpProxyPort,
-        proxyUsername: proxyUsername,
-        proxyPassword: proxyPassword,
-        assumeViaTunnel: assumeViaTunnel,
-      );
-      return (info, null);
-    } catch (e) {
-      return (null, e.toString());
+      final result = await run();
+      return (result, result == null ? ProbeFailure.invalidResponse : null);
+    } on TimeoutException {
+      return (null, ProbeFailure.timeout);
+    } on FormatException {
+      return (null, ProbeFailure.invalidResponse);
+    } on Exception {
+      return (null, ProbeFailure.unavailable);
     }
   }
 
-  static Future<String?> _checkIpv6({
-    int? localHttpProxyPort,
-    String? proxyUsername,
-    String? proxyPassword,
-  }) async {
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 4);
-    if (localHttpProxyPort != null && localHttpProxyPort > 0) {
-      client.findProxy = (_) => 'PROXY 127.0.0.1:$localHttpProxyPort';
-      if (proxyUsername != null &&
-          proxyUsername.isNotEmpty &&
-          proxyPassword != null) {
-        client.addProxyCredentials(
-          '127.0.0.1',
-          localHttpProxyPort,
-          '',
-          HttpClientBasicCredentials(proxyUsername, proxyPassword),
-        );
-      }
-    } else {
-      client.findProxy = (_) => 'DIRECT';
-    }
-    try {
-      final req = await client
-          .getUrl(Uri.parse('https://api6.ipify.org?format=json'))
-          .timeout(const Duration(seconds: 4));
-      final resp = await req.close().timeout(const Duration(seconds: 4));
-      if (resp.statusCode != 200) {
-        await resp.drain<void>();
-        return null;
-      }
-      final body = await resp.transform(utf8.decoder).join();
-      final map = jsonDecode(body) as Map<String, dynamic>;
-      final ip = map['ip']?.toString().trim() ?? '';
-      return ip.contains(':') ? ip : null;
-    } catch (_) {
-      return null;
-    } finally {
-      client.close(force: true);
-    }
-  }
-
-  static Future<(DnsLeakInfo?, String?)> _checkDnsLeak({
-    int? localHttpProxyPort,
-    String? proxyUsername,
-    String? proxyPassword,
-  }) async {
+  static Future<DnsLeakInfo?> _checkDnsLeak(IpCheckService session) async {
     final rng = Random.secure();
     final leakId = 1000000 + rng.nextInt(8999999);
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 6);
-    if (localHttpProxyPort != null && localHttpProxyPort > 0) {
-      client.findProxy = (_) => 'PROXY 127.0.0.1:$localHttpProxyPort';
-      if (proxyUsername != null &&
-          proxyUsername.isNotEmpty &&
-          proxyPassword != null) {
-        client.addProxyCredentials(
-          '127.0.0.1',
-          localHttpProxyPort,
-          '',
-          HttpClientBasicCredentials(proxyUsername, proxyPassword),
-        );
-      }
-    } else {
-      client.findProxy = (_) => 'DIRECT';
-    }
-    try {
-      // Primary (HTTPS-only): bash.ws DNS leak test API.
-      // Step 1: trigger 3 unique subdomain DNS resolutions through the same proxy/tunnel.
-      await Future.wait(
-        List.generate(3, (i) async {
-          try {
-            final req = await client
-                .getUrl(Uri.parse('https://${i + 1}.$leakId.bash.ws'))
-                .timeout(const Duration(seconds: 3));
-            final resp = await req.close().timeout(const Duration(seconds: 3));
-            await resp.drain<void>();
-          } catch (_) {
-            // Even a TLS/HTTP refusal still registers the authoritative DNS query!
-          }
-        }),
-      );
-
-      // Step 2: fetch JSON resolver results over HTTPS.
-      try {
-        final req = await client
-            .getUrl(Uri.parse('https://bash.ws/dnsleak/test/$leakId?json'))
-            .timeout(const Duration(seconds: 7));
-        final resp = await req.close().timeout(const Duration(seconds: 7));
-        if (resp.statusCode == 200) {
-          final body = await resp.transform(utf8.decoder).join();
-          final decoded = jsonDecode(body);
-          if (decoded is List) {
-            final info = parseBashWsDnsLeakResponse(decoded);
-            if (info != null) return (info, null);
-          }
-        } else {
-          await resp.drain<void>();
-        }
-      } catch (_) {}
-
-      // Secondary (HTTPS-only): ipleak.net session DNS detection.
-      final sessionHex = List<int>.generate(20, (_) => rng.nextInt(256))
-          .map((b) => b.toRadixString(16).padLeft(2, '0'))
-          .join();
-      final req = await client
-          .getUrl(Uri.parse('https://$sessionHex-lb.ipleak.net/dnsdetection/'))
-          .timeout(const Duration(seconds: 7));
-      final resp = await req.close().timeout(const Duration(seconds: 7));
-      if (resp.statusCode != 200) {
-        await resp.drain<void>();
-        return (null, 'HTTP ${resp.statusCode}');
-      }
-      final body = await resp.transform(utf8.decoder).join();
-      final decoded = jsonDecode(body);
-      if (decoded is Map<String, dynamic>) {
-        final ip = (decoded['ip'] ?? '').toString().trim();
-        if (ip.isNotEmpty) {
-          final cc = (decoded['country_code'] ?? '').toString().trim().toUpperCase();
-          final cn = (decoded['country_name'] ?? '').toString().trim();
-          final isp = (decoded['isp_name'] ?? '').toString().trim();
-          return (
-            DnsLeakInfo(
-              dnsIp: ip,
-              dnsGeo: [if (cn.isNotEmpty) cn else cc, if (isp.isNotEmpty) isp]
-                  .where((s) => s.isNotEmpty)
-                  .join(' - '),
-              countryCode: cc,
-              asn: isp,
-              resolvers: [ip],
-            ),
-            null,
+    await Future.wait(
+      List.generate(3, (i) async {
+        try {
+          await session.fetchJson(
+            'https://${i + 1}.$leakId.bash.ws',
+            timeout: const Duration(seconds: 3),
+            probeOnly: true,
           );
+        } on Exception {
+          // A DNS lookup can still register when TLS or HTTP fails.
         }
+      }),
+    );
+    if (session.isClosed) return null;
+    try {
+      final decoded = await session.fetchJson(
+        'https://bash.ws/dnsleak/test/$leakId?json',
+      );
+      if (decoded is List) {
+        final info = parseBashWsDnsLeakResponse(decoded);
+        if (info != null) return info;
       }
-      return (null, 'Invalid response');
-    } catch (e) {
-      return (null, e.toString());
-    } finally {
-      client.close(force: true);
+    } on Exception {
+      // The fallback must use the same route as the initial queries.
     }
+    if (session.isClosed) return null;
+    final sessionHex = List<int>.generate(
+      20,
+      (_) => rng.nextInt(256),
+    ).map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    final decoded = await session.fetchJson(
+      'https://$sessionHex-lb.ipleak.net/dnsdetection/',
+    );
+    if (decoded is! Map) return null;
+    return parseBashWsDnsLeakResponse([
+      {
+        'type': 'dns',
+        'ip': decoded['ip'],
+        'country': decoded['country_code'],
+        'country_name': decoded['country_name'],
+        'asn': decoded['isp_name'],
+      },
+    ]);
   }
 }

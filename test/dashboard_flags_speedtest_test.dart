@@ -100,7 +100,7 @@ void main() {
           _wrapTestApp(
             Row(
               children: [
-                const Expanded(child: Text('Helsinki-Turku-443')),
+                const Expanded(child: Text('Helsinki-Demo1-443')),
                 SpeedTestPillButton(
                   connected: false,
                   speedState: const ActiveSpeedTestState(),
@@ -168,7 +168,7 @@ void main() {
             children: [
               const Expanded(
                 child: Text(
-                  'Helsinki-Turku-443-Chrome-VeryLongServerName',
+                  'Helsinki-Demo1-443-Chrome-VeryLongServerName',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),

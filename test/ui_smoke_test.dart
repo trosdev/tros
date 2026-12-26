@@ -61,7 +61,7 @@ class _FakeTrosController extends TrosController {
       profiles: [
         ServerProfile(
           id: 'p1',
-          name: 'Helsinki-Turku-443-Chrome',
+          name: 'Helsinki-Demo1-443-Chrome',
           protocol: VpnProtocol.vless,
           address: '198.51.100.192',
           port: 443,
@@ -73,7 +73,7 @@ class _FakeTrosController extends TrosController {
         ),
         ServerProfile(
           id: 'p2',
-          name: 'Aeza-Hy2-Backup',
+          name: 'Demo-Hy2-Backup',
           protocol: VpnProtocol.hysteria2,
           address: 'de.example.net',
           port: 8443,
@@ -364,8 +364,8 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      final selector = find.text('Авто · Helsinki-Turku-443-Chrome');
-      final alternate = find.text('Aeza-Hy2-Backup');
+      final selector = find.text('Авто · Helsinki-Demo1-443-Chrome');
+      final alternate = find.text('Demo-Hy2-Backup');
       expect(find.text('30 ± 4 мс'), findsOneWidget);
       await tester.tap(selector);
       await tester.pump();
@@ -441,9 +441,9 @@ void main() {
       await tester.pump(const Duration(milliseconds: 200));
 
       // 1. Home screen (connected state with Auto Select bar + bottom server card)
-      const autoBarText = 'Авто · Helsinki-Turku-443-Chrome · 30 ± 4 мс';
+      const autoBarText = 'Авто · Helsinki-Demo1-443-Chrome · 30 ± 4 мс';
       expect(find.text(autoBarText), findsOneWidget);
-      expect(find.text('Helsinki-Turku-443-Chrome'), findsOneWidget);
+      expect(find.text('Helsinki-Demo1-443-Chrome'), findsOneWidget);
       expect(find.text('Подключено'), findsOneWidget);
       expect(find.text('30 ± 4 мс'), findsOneWidget);
       expect(find.text('Быстрые настройки'), findsOneWidget);
@@ -453,7 +453,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 250));
       expect(find.text('Автовыбор · Самый стабильный'), findsOneWidget);
-      expect(find.text('Aeza-Hy2-Backup'), findsOneWidget);
+      expect(find.text('Demo-Hy2-Backup'), findsOneWidget);
       // Close dropdown by tapping bar again
       await tester.tap(find.text(autoBarText));
       await tester.pump();
@@ -483,16 +483,16 @@ void main() {
       await tester.tap(find.text('Общий доступ к подключению'));
       await tester.pump(const Duration(milliseconds: 150));
 
-      // Open the exit node dropdown & pick eligible profile ('Aeza-Hy2-Backup'), then reset to Off
+      // Open the exit node dropdown & pick eligible profile ('Demo-Hy2-Backup'), then reset to Off
       await tester.tap(find.text('Выходной узел'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       expect(find.text('Cloudflare WARP'), findsOneWidget);
-      await tester.tap(find.text('Aeza-Hy2-Backup').last);
+      await tester.tap(find.text('Demo-Hy2-Backup').last);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       expect(find.text('Выключено'), findsOneWidget);
-      expect(find.text('Aeza-Hy2-Backup'), findsOneWidget);
+      expect(find.text('Demo-Hy2-Backup'), findsOneWidget);
       await tester.tap(find.text('Выходной узел'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
@@ -513,7 +513,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 250));
       expect(find.text('Добавить профиль'), findsOneWidget);
-      expect(find.text('Aeza-Hy2-Backup'), findsOneWidget);
+      expect(find.text('Demo-Hy2-Backup'), findsOneWidget);
 
       await tester.tap(find.text('Добавить профиль'));
       await tester.pump();
@@ -629,10 +629,10 @@ void main() {
       await tester.pump(const Duration(milliseconds: 250));
       expect(find.text('Cloudflare WARP'), findsOneWidget);
       expect(find.text('Другой профиль (Каскад)'), findsOneWidget);
-      expect(find.text('Aeza-Hy2-Backup'), findsOneWidget);
-      // Main profile Helsinki-Turku-443-Chrome must NOT appear as a selectable chain option inside dialog
+      expect(find.text('Demo-Hy2-Backup'), findsOneWidget);
+      // Main profile Helsinki-Demo1-443-Chrome must NOT appear as a selectable chain option inside dialog
       expect(
-        find.text('Helsinki-Turku-443-Chrome'),
+        find.text('Helsinki-Demo1-443-Chrome'),
         findsOneWidget,
       ); // only on stage 3 behind barrier
       await tester.tap(find.text('Отключить').last);
@@ -1073,7 +1073,7 @@ void main() {
 
       // Top bar shows Auto + active node + live ping/jitter
       expect(
-        find.text('Авто · Helsinki-Turku-443-Chrome · 30 ± 4 мс'),
+        find.text('Авто · Helsinki-Demo1-443-Chrome · 30 ± 4 мс'),
         findsOneWidget,
       );
       // The server row also reflects jitter.
@@ -1081,7 +1081,7 @@ void main() {
 
       // Open top dropdown -> top row is Auto select · Most stable
       await tester.tap(
-        find.text('Авто · Helsinki-Turku-443-Chrome · 30 ± 4 мс'),
+        find.text('Авто · Helsinki-Demo1-443-Chrome · 30 ± 4 мс'),
       );
       await tester.pump(const Duration(milliseconds: 250));
       expect(find.text('Автовыбор · Самый стабильный'), findsOneWidget);

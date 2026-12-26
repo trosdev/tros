@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -142,7 +143,7 @@ class TrosServiceInstallResult {
 /// Authenticated loopback HTTP/JSON IPC client for `tros-service.exe`.
 /// Reuses a persistent keep-alive `HttpClient` to minimize socket churn.
 class WindowsServiceClient {
-  static const expectedServiceVersion = '1.5.0';
+  static const expectedServiceVersion = '1.5.1';
 
   WindowsServiceClient({
     this.port = 20899,
@@ -156,12 +157,12 @@ class WindowsServiceClient {
   String? _cachedToken;
   DateTime? _cachedTokenMtime;
 
-  HttpClient _http() {
-    return _client ??= (HttpClient()
+  static HttpClient _newClient() => HttpClient()
       ..connectionTimeout = const Duration(seconds: 3)
       ..idleTimeout = const Duration(seconds: 15)
-      ..findProxy = (_) => 'DIRECT');
-  }
+      ..findProxy = (_) => 'DIRECT';
+
+  HttpClient _http() => _client ??= _newClient();
 
   static String _defaultTokenPath() {
     final pd = Platform.environment['ProgramData'] ?? r'C:\ProgramData';
@@ -255,13 +256,25 @@ class WindowsServiceClient {
   /// Requests `tros-service.exe` (running as SYSTEM) to download and verify an
   /// official upstream core (`sing-box`, `xray`, `mihomo`, `wintun`, `xray-geo`)
   /// into admin-protected `C:\ProgramData\tros\cores` without any UAC prompt.
-  Future<TrosServiceInstallResult> installCore(String coreType) async {
-    final json = await _post(
-      '/core/install',
-      {'coreType': coreType},
-      timeout: const Duration(minutes: 4),
-    );
-    return TrosServiceInstallResult.fromJson(json);
+  Future<TrosServiceInstallResult> installCore(
+    String coreType, {
+    Future<void>? cancelled,
+    Duration timeout = const Duration(seconds: 95),
+  }) async {
+    // Closing just this socket cancels r.Context() in the service, including
+    // an older service. Never interrupt control or Kill Switch requests.
+    final client = _newClient();
+    try {
+      final json = await Future.any<Map<String, dynamic>>([
+        _post('/core/install', {'coreType': coreType},
+            client: client, timeout: timeout),
+        if (cancelled != null)
+          cancelled.then((_) => throw const HttpException('Install cancelled')),
+      ]).timeout(timeout);
+      return TrosServiceInstallResult.fromJson(json);
+    } finally {
+      client.close(force: true);
+    }
   }
 
   Future<TrosServiceStatus> setKillSwitch({
@@ -427,8 +440,9 @@ class WindowsServiceClient {
     String path,
     Map<String, dynamic> body, {
     Duration timeout = const Duration(seconds: 10),
+    HttpClient? client,
   }) async {
-    final req = await _http()
+    final req = await (client ?? _http())
         .postUrl(Uri.parse('http://127.0.0.1:$port$path'))
         .timeout(timeout);
     req.headers.set('Content-Type', 'application/json');
@@ -436,6 +450,9 @@ class WindowsServiceClient {
     req.write(jsonEncode(body));
     final resp = await req.close().timeout(timeout);
     final text = await resp.transform(utf8.decoder).join().timeout(timeout);
+    if (path == '/core/install' && resp.statusCode == HttpStatus.gatewayTimeout) {
+      throw TimeoutException('Core download timed out');
+    }
     final decoded = text.isEmpty
         ? <String, dynamic>{}
         : (jsonDecode(text) as Map<String, dynamic>);

@@ -37,7 +37,12 @@ class _WindowsSetupScreenState extends ConsumerState<WindowsSetupScreen> {
     try {
       await controller.setupWindows(_pending);
     } on SetupFailure catch (failure) {
-      if (mounted) setState(() => _error = failure);
+      if (!mounted) return;
+      if (failure.issue == SetupIssue.cancelled) {
+        if (ref.read(trosProvider).canUseInstalled) controller.skipSetup();
+        return;
+      }
+      setState(() => _error = failure);
     }
   }
 
@@ -83,16 +88,24 @@ class _WindowsSetupScreenState extends ConsumerState<WindowsSetupScreen> {
     }
 
     final plan = app.setupPlan;
+    final continueLabel = app.canUseInstalled
+        ? (en
+              ? 'Continue with installed cores'
+              : 'Продолжить с установленными ядрами')
+        : (en ? 'Continue without setup' : 'Продолжить без настройки');
     if (app.settingUp) {
       final current = app.downloadingCore;
+      final name = current == null
+          ? null
+          : current == SetupPart.mihomo.engine && app.needsWintun
+          ? 'wintun.dll'
+          : SetupPart.forEngine(current).label;
       final status = app.isManagingService
           ? (en
                 ? 'Confirm the Windows administrator prompt.'
                 : 'Подтвердите запрос администратора Windows.')
-          : current != null
-          ? (en
-                ? 'Installing ${SetupPart.forEngine(current).label}…'
-                : 'Устанавливаем ${SetupPart.forEngine(current).label}…')
+          : name != null
+          ? (en ? 'Installing $name…' : 'Устанавливаем $name…')
           : (en ? 'Checking components…' : 'Проверяем компоненты…');
       return _Layout(
         title: en ? 'Setting up tros' : 'Настраиваем tros',
@@ -108,6 +121,15 @@ class _WindowsSetupScreenState extends ConsumerState<WindowsSetupScreen> {
                       ? app.isManagingService
                       : part.engine == current,
                 ),
+            if (current != null) ...[
+              const SizedBox(height: 12),
+              _TextAction(
+                label: app.canUseInstalled
+                    ? continueLabel
+                    : (en ? 'Cancel download' : 'Отменить загрузку'),
+                onTap: controller.cancelCoreDownload,
+              ),
+            ],
           ],
         ),
       );
@@ -119,16 +141,28 @@ class _WindowsSetupScreenState extends ConsumerState<WindowsSetupScreen> {
       final (title, detail) = _failureText(failure, en);
       return _Layout(
         title: title,
-        detail: detail,
+        detail: app.canUseInstalled
+            ? (en
+                  ? 'You can connect now. Install the remaining components later in Settings → Engine & cores.'
+                  : 'Уже можно подключаться. Остальные компоненты доступны в разделе «Настройки → Движок и ядра».')
+            : detail,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (app.canUseInstalled) ...[
+              MonoButton(
+                label: continueLabel,
+                primary: true,
+                onPressed: controller.skipSetup,
+              ),
+              const SizedBox(height: 12),
+            ],
             if (external) ...[
               MonoButton(
                 label: en ? 'Get AmneziaWG' : 'Скачать AmneziaWG',
                 onPressed: _openAmnezia,
                 icon: Icons.open_in_new_rounded,
-                primary: true,
+                primary: !app.canUseInstalled,
               ),
               if (_openingFailed) const SelectableText(_amneziaUrl),
               const SizedBox(height: 12),
@@ -137,7 +171,7 @@ class _WindowsSetupScreenState extends ConsumerState<WindowsSetupScreen> {
               label: external
                   ? (en ? 'Check again' : 'Проверить ещё раз')
                   : (en ? 'Retry' : 'Повторить'),
-              primary: !external,
+              primary: !external && !app.canUseInstalled,
               onPressed: () => _run(_pending),
             ),
             const SizedBox(height: 8),
@@ -145,10 +179,8 @@ class _WindowsSetupScreenState extends ConsumerState<WindowsSetupScreen> {
               label: en ? 'Back' : 'Назад',
               onTap: () => setState(() => _error = null),
             ),
-            _TextAction(
-              label: en ? 'Continue without setup' : 'Продолжить без настройки',
-              onTap: controller.skipSetup,
-            ),
+            if (!app.canUseInstalled)
+              _TextAction(label: continueLabel, onTap: controller.skipSetup),
           ],
         ),
       );
@@ -252,17 +284,15 @@ class _WindowsSetupScreenState extends ConsumerState<WindowsSetupScreen> {
             onTap: () => setState(() => _manual = true),
           ),
           const SizedBox(height: 16),
-          _TextAction(
-            label: en ? 'Continue without setup' : 'Продолжить без настройки',
-            onTap: controller.skipSetup,
-          ),
-          Text(
-            en
-                ? 'Connections will be unavailable'
-                : 'Подключение пока будет недоступно',
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 13, color: p.fgMuted),
-          ),
+          _TextAction(label: continueLabel, onTap: controller.skipSetup),
+          if (!app.canUseInstalled)
+            Text(
+              en
+                  ? 'Connections will be unavailable'
+                  : 'Подключение пока будет недоступно',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 13, color: p.fgMuted),
+            ),
         ],
       ),
     );
@@ -302,6 +332,16 @@ class _WindowsSetupScreenState extends ConsumerState<WindowsSetupScreen> {
               'Нет файла службы',
               'Восстановите cores/tros-service.exe из установщика tros.',
             ),
+    SetupIssue.timeout =>
+      en
+          ? (
+              '$name download timed out',
+              'The server stopped responding. Retry or select a different core in manual setup.',
+            )
+          : (
+              'Время загрузки $name истекло',
+              'Сервер не отвечает. Повторите попытку или выберите другое совместимое ядро в ручной настройке.',
+            ),
     SetupIssue.download =>
       en
           ? (
@@ -312,6 +352,18 @@ class _WindowsSetupScreenState extends ConsumerState<WindowsSetupScreen> {
               'Не удалось установить $name',
               'Проверьте сеть и повторите попытку. Установленные компоненты сохранятся.',
             ),
+    SetupIssue.wintun =>
+      en
+          ? (
+              'Could not install wintun.dll',
+              'Mihomo is installed. TUN also needs wintun.dll. Retry to download only the missing file.',
+            )
+          : (
+              'Не удалось установить wintun.dll',
+              'Mihomo уже установлен. Для режима TUN нужен ещё wintun.dll. Нажмите «Повторить», чтобы скачать только этот файл.',
+            ),
+    SetupIssue.cancelled =>
+      en ? ('Download cancelled', '') : ('Загрузка отменена', ''),
     SetupIssue.external =>
       en
           ? (

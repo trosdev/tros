@@ -3,11 +3,11 @@
 ; Save this file as UTF-8.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.1-beta"
+  #define MyAppVersion "0.2.2-beta"
 #endif
 
 #ifndef MyFileVersion
-  #define MyFileVersion "0.2.1.3"
+  #define MyFileVersion "0.2.2.4"
 #endif
 
 #define MyAppName "tros"

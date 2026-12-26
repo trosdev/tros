@@ -784,7 +784,7 @@ func TestWfpKillSwitchSanitizationAndHttpEndpoints(t *testing.T) {
 	if err := json.Unmarshal(recEn.Body.Bytes(), &mgrSt); err != nil {
 		t.Fatal(err)
 	}
-	if !mgrSt.KillSwitch || mgrSt.KillSwitchBackend != "wfp" || mgrSt.KillSwitchFilters == 0 || mgrSt.Version != "1.5.0" {
+	if !mgrSt.KillSwitch || mgrSt.KillSwitchBackend != "wfp" || mgrSt.KillSwitchFilters == 0 || mgrSt.Version != ServiceVersion {
 		t.Fatalf("unexpected ManagerStatus after enable: %+v", mgrSt)
 	}
 

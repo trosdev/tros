@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:dio/dio.dart' show CancelToken, DioException, DioExceptionType;
 import 'package:flutter/foundation.dart' show protected;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
 import '../data/services/auto_select_service.dart';
@@ -37,10 +39,19 @@ import '../engine/contracts/core_adapter.dart';
 import '../engine/orchestrator/core_orchestrator.dart';
 import '../engine/platform/windows/windows_autostart.dart';
 import '../engine/platform/windows/windows_service_client.dart';
+import '../engine/telemetry/core_telemetry_client.dart';
 import 'windows_setup.dart';
 
 // An installer restart restores the previous session without changing autoConnect.
 final resumeAfterUpdateProvider = Provider<bool?>((_) => null);
+
+/// Only the log view and connection inspector display the live connection
+/// list. Riverpod shares one subscription until the last view is closed.
+final connectionDetailsProvider = Provider.autoDispose<void>((ref) {
+  final telemetry = ref.watch(trosProvider.notifier)._telemetry;
+  telemetry.setConnectionsVisible(true);
+  ref.onDispose(() => telemetry.setConnectionsVisible(false));
+});
 
 class TrosAppState {
   const TrosAppState({
@@ -79,8 +90,23 @@ class TrosAppState {
   final SetupGate setupGate;
   final bool settingUp;
   final bool serviceRegistered;
+  bool get canUseInstalled =>
+      setupPlan.ready &&
+      (!settings.killSwitch || !settings.killSwitchFirewallBlock ||
+          serviceStatus.killSwitch);
+
+  bool get setupPending => setupGate == SetupGate.skipped && !canUseInstalled;
+
+  bool get needsWintun => settings.effectiveForCore.connectionMode == ConnectionMode.tun &&
+      coreBinaries.any((b) => b.coreType == VpnCoreType.mihomo &&
+          b.missingWintun && b.versionText != null && b.isInstalled &&
+          p.windows.equals(p.windows.dirname(b.resolvedPath!),
+              CoreOrchestrator.trustedServiceCoresDirectory()));
+
   bool get connectionAllowed =>
-      initialized && setupGate == SetupGate.ready && !settingUp;
+      initialized && !settingUp &&
+      (setupGate == SetupGate.ready ||
+          (setupGate == SetupGate.skipped && canUseInstalled));
 
   WindowsSetupPlan get setupPlan {
     final tun = settings.effectiveForCore.connectionMode == ConnectionMode.tun;
@@ -211,6 +237,7 @@ class TrosAppState {
     VpnCoreType? downloadingCore,
     bool clearDownloadingCore = false,
     ExternalIpInfo? externalIp,
+    bool clearExternalIp = false,
     bool? isCheckingIp,
     bool? isTestingLatency,
     bool? isTestingSpeed,
@@ -224,6 +251,8 @@ class TrosAppState {
     bool? isCheckingFirewall,
     bool? uiVisible,
   }) {
+    final sessionChanged =
+        runtime != null && runtime.sessionKey != this.runtime.sessionKey;
     return TrosAppState(
       initialized: initialized ?? this.initialized,
       setupGate: setupGate ?? this.setupGate,
@@ -246,8 +275,10 @@ class TrosAppState {
       downloadingCore: clearDownloadingCore
           ? null
           : (downloadingCore ?? this.downloadingCore),
-      externalIp: externalIp ?? this.externalIp,
-      isCheckingIp: isCheckingIp ?? this.isCheckingIp,
+      externalIp: sessionChanged || clearExternalIp
+          ? null
+          : externalIp ?? this.externalIp,
+      isCheckingIp: sessionChanged ? false : isCheckingIp ?? this.isCheckingIp,
       isTestingLatency: isTestingLatency ?? this.isTestingLatency,
       isTestingSpeed: isTestingSpeed ?? this.isTestingSpeed,
       activeSpeedTest: activeSpeedTest ?? this.activeSpeedTest,
@@ -271,7 +302,9 @@ class TrosController extends Notifier<TrosAppState> {
   final _storage = TrosStorage();
   late final SubscriptionService _subscriptionService;
   late final CoreDownloaderService _coreDownloader;
+  CancelToken? _coreDownload;
   late final CoreOrchestrator _orchestrator;
+  final _telemetry = CoreTelemetryClient(connectionsVisible: false);
   Timer? _subAutoUpdateTimer;
   Timer? _autoSelectTimer;
   Timer? _autoSelectInitialTimer;
@@ -282,15 +315,22 @@ class TrosController extends Notifier<TrosAppState> {
   int _autoSelectGeneration = 0;
   SpeedTestCancelToken? _activeSpeedCancelToken;
   int _activeSpeedGeneration = 0;
+  IpCheckService? _ipCheck;
+  IpCheckService? _leakCheck;
 
   @override
   TrosAppState build() {
     _subscriptionService = SubscriptionService();
     _coreDownloader = CoreDownloaderService();
     _orchestrator = CoreOrchestrator(
+      telemetry: _telemetry,
       onStateChanged: (nextRuntime) {
         final prevPhase = state.runtime.phase;
         final prevActiveId = state.runtime.activeProfileId;
+        if (state.runtime.sessionKey != nextRuntime.sessionKey) {
+          _ipCheck?.close();
+          cancelLeakCheck();
+        }
         state = state.copyWith(runtime: nextRuntime);
         if (!nextRuntime.phase.isActive ||
             (prevActiveId != null &&
@@ -308,6 +348,9 @@ class TrosController extends Notifier<TrosAppState> {
     );
 
     ref.onDispose(() {
+      _ipCheck?.close();
+      cancelLeakCheck();
+      cancelCoreDownload();
       _subAutoUpdateTimer?.cancel();
       _stopAutoSelectLoop();
       _cancelActiveTunnelSpeedTest(resetState: false);
@@ -399,7 +442,6 @@ class TrosController extends Notifier<TrosAppState> {
     }
     final selectedId = await _storage.loadSelectedProfileId();
     final binaries = await _orchestrator.detectBinaries(forceRefresh: true);
-    final coresDir = await _orchestrator.getCoresInstallDirectory();
     final xrayPath = binaries
         .where((b) => b.coreType == VpnCoreType.xray)
         .firstOrNull
@@ -439,7 +481,7 @@ class TrosController extends Notifier<TrosAppState> {
     }
 
     await _orchestrator.initialize(startupService: svcStatus);
-    final previous = Platform.isWindows ? await _storage.loadSetupComponents() : null;
+    final coresDir = await _orchestrator.coresFolder(binaries, svcStatus);
     final snapshot = state.copyWith(
       initialized: true,
       serviceRegistered: registered,
@@ -457,13 +499,9 @@ class TrosController extends Notifier<TrosAppState> {
     );
 
     final restored = resumeAfterUpdate ?? settings.autoConnect;
-    final showSetup = Platform.isWindows && snapshot.setupPlan.needsSetup(
-      previous == null ? null : {
-        for (final part in SetupPart.values)
-          if (previous.contains(part.name)) part,
-      },
-      restoring: resumeAfterUpdate == true || strict,
-    );
+    // Older versions remembered the entire automatic bundle, including
+    // optional engines. That list must never prevent a working connection.
+    final showSetup = Platform.isWindows && !snapshot.setupPlan.ready;
     _connectAfterSetup = showSetup && restored && snapshot.selectedProfile != null;
     state = snapshot.copyWith(
       setupGate: showSetup ? SetupGate.choose : SetupGate.ready,
@@ -523,8 +561,10 @@ class TrosController extends Notifier<TrosAppState> {
       xrayBinaryPath: xrayPath,
     );
     final svcStatus = await service;
+    final coresDir = await _orchestrator.coresFolder(binaries, svcStatus);
     state = state.copyWith(
       coreBinaries: binaries,
+      coresDirectory: coresDir,
       ruleSets: ruleSets,
       serviceStatus: svcStatus,
       serviceRegistered: registered,
@@ -542,7 +582,9 @@ class TrosController extends Notifier<TrosAppState> {
   void skipSetup() {
     if (state.setupGate == SetupGate.choose && !state.settingUp) {
       _connectAfterSetup = false;
-      state = state.copyWith(setupGate: SetupGate.skipped);
+      state = state.copyWith(
+        setupGate: state.canUseInstalled ? SetupGate.ready : SetupGate.skipped,
+      );
     }
   }
 
@@ -565,8 +607,13 @@ class TrosController extends Notifier<TrosAppState> {
             await _setupService();
             return;
           }
-          final error = await downloadOrUpdateCore(part.engine!, refresh: false);
-          if (error != null) throw SetupFailure(SetupIssue.download, part);
+          final issue = await downloadOrUpdateCore(part.engine!, refresh: false);
+          if (!ref.mounted) throw const SetupFailure(SetupIssue.cancelled);
+          if (issue != null) {
+            // The executable can already be installed when Wintun fails.
+            await refreshCoreBinaries();
+            throw SetupFailure(issue, part);
+          }
         },
       );
       final settings = state.settings;
@@ -626,8 +673,14 @@ class TrosController extends Notifier<TrosAppState> {
     }
   }
 
-  Future<String?> downloadOrUpdateCore(VpnCoreType coreType, {bool refresh = true}) async {
-    if (state.downloadingCore != null) return 'Загрузка уже идёт';
+  void cancelCoreDownload() => _coreDownload?.cancel();
+
+  Future<SetupIssue?> downloadOrUpdateCore(VpnCoreType coreType, {bool refresh = true}) async {
+    if (state.downloadingCore != null) return SetupIssue.busy;
+    final token = _coreDownload = CancelToken();
+    Timer? deadline;
+    var timedOut = false;
+    final wintunOnly = coreType == VpnCoreType.mihomo && state.needsWintun;
     state = state.copyWith(downloadingCore: coreType);
     try {
       // P1.9: Stop active core if we are updating the currently running binary,
@@ -646,22 +699,43 @@ class TrosController extends Notifier<TrosAppState> {
       final svcStatus = Platform.isWindows && (!state.settingUp || state.serviceRegistered)
           ? await _orchestrator.checkServiceStatus()
           : const TrosServiceStatus();
+      if (token.isCancelled) return SetupIssue.cancelled;
       if (Platform.isWindows &&
           svcStatus.reachable &&
           svcStatus.supportsCoreInstall &&
           coreType != VpnCoreType.amneziaWg &&
           coreType != VpnCoreType.auto) {
-        final res = await _orchestrator.installCoreViaService(coreType);
+        final res = await _orchestrator.installCoreViaService(
+          coreType,
+          cancelled: token.whenCancel,
+          wintunOnly: wintunOnly,
+        );
         _appendLog(
           'CORES',
           LogLevel.info,
-          'Доверенное ядро ${coreType.badge} обновлено до ${res.versionTag} (${res.installedPath}).',
+          '${wintunOnly ? 'Wintun' : coreType.badge} обновлено до ${res.versionTag} (${res.installedPath}).',
         );
+        if (coreType == VpnCoreType.mihomo && !wintunOnly &&
+            state.settings.effectiveForCore.connectionMode == ConnectionMode.tun &&
+            res.wintunPath.isEmpty) {
+          if (refresh) await refreshCoreBinaries();
+          return SetupIssue.wintun;
+        }
       } else {
+        // A user-directory binary can never satisfy a TUN install.
+        if (Platform.isWindows &&
+            state.settings.effectiveForCore.connectionMode == ConnectionMode.tun) {
+          return SetupIssue.service;
+        }
         final coresDir = await _orchestrator.getCoresInstallDirectory();
+        deadline = Timer(const Duration(seconds: 90), () {
+          timedOut = true;
+          token.cancel();
+        });
         final res = await _coreDownloader.downloadLatest(
           coreType: coreType,
           targetCoresDir: coresDir,
+          cancelToken: token,
           onStatus: (msg) => _appendLog('CORES', LogLevel.info, msg),
         );
         _appendLog(
@@ -671,12 +745,21 @@ class TrosController extends Notifier<TrosAppState> {
         );
       }
       if (refresh) await refreshCoreBinaries();
-      state = state.copyWith(clearDownloadingCore: true);
       return null;
     } catch (e) {
-      state = state.copyWith(clearDownloadingCore: true);
+      if (!ref.mounted || (token.isCancelled && !timedOut)) return SetupIssue.cancelled;
       _appendLog('CORES', LogLevel.error, 'Ошибка загрузки ${coreType.badge}: $e');
-      return e.toString();
+      if (wintunOnly) return SetupIssue.wintun;
+      if (timedOut || e is TimeoutException ||
+          (e is DioException && (e.type == DioExceptionType.connectionTimeout ||
+              e.type == DioExceptionType.receiveTimeout))) {
+        return SetupIssue.timeout;
+      }
+      return SetupIssue.download;
+    } finally {
+      deadline?.cancel();
+      _coreDownload = null;
+      if (ref.mounted) state = state.copyWith(clearDownloadingCore: true);
     }
   }
 
@@ -718,52 +801,79 @@ class TrosController extends Notifier<TrosAppState> {
     }
   }
 
-  /// Runs built-in IPv4 + IPv6 + real DNS (`edns.ip-api.com`) + Firewall/TUN leak test.
-  Future<LeakCheckReport> runLeakCheck() async {
-    final svcStatus = await _orchestrator.checkServiceStatus();
-    state = state.copyWith(serviceStatus: svcStatus);
-
-    int? proxyPort;
-    var assumeViaTunnel = false;
-    final activeCore = state.runtime.activeCore;
-    if (state.runtime.phase.isActive && activeCore != null) {
-      if (activeCore == VpnCoreType.amneziaWg ||
-          state.runtime.activeMode == ConnectionMode.tun) {
-        proxyPort = null;
-        assumeViaTunnel = true;
-      } else {
-        proxyPort = activeCore == VpnCoreType.xray
-            ? state.settings.mixedPort + 1
-            : state.settings.mixedPort;
-      }
+  /// TUN probes follow the OS routing table, including any direct rules.
+  /// Only require a loopback proxy in an active, non-TUN proxy session.
+  IpCheckService? _newDiagnostic() {
+    final runtime = state.runtime;
+    if (runtime.phase.isBusy) return null;
+    if (!runtime.phase.isActive ||
+        runtime.activeCore == VpnCoreType.amneziaWg ||
+        runtime.activeMode == ConnectionMode.tun) {
+      return IpCheckService();
     }
+    final ctx = _orchestrator.activeProbeContext;
+    if (ctx == null) return null;
+    if (ctx.isRawProfile) {
+      final port = ctx.httpProxyPort;
+      if (port == null || port <= 0) return null;
+      return IpCheckService(localHttpProxyPort: port);
+    }
+    // URL tests deliberately omit the proxy for direct-by-default rules.
+    // Leak checks must still use that listener to exercise those rules.
+    final s = state.settings;
+    return IpCheckService(
+      localHttpProxyPort: ctx.httpProxyPort ??
+          (runtime.activeCore == VpnCoreType.xray ? s.mixedPort + 1 : s.mixedPort),
+      proxyUsername: ctx.proxyUsername ??
+          (s.requireLocalProxyAuth ? InboundsHelper.defaultProxyUsername : null),
+      proxyPassword: ctx.proxyPassword ??
+          (s.requireLocalProxyAuth ? s.effectiveProxyPassword : null),
+    );
+  }
 
-    final report = await LeakCheckService.runLeakTest(
-      settings: state.settings,
-      serviceStatus: svcStatus,
-      vpnConnected: state.runtime.phase.isActive,
-      localHttpProxyPort: proxyPort,
-      proxyUsername: (proxyPort != null && state.settings.requireLocalProxyAuth)
-          ? InboundsHelper.defaultProxyUsername
-          : null,
-      proxyPassword: (proxyPort != null && state.settings.requireLocalProxyAuth)
-          ? state.settings.effectiveProxyPassword
-          : null,
-      assumeViaTunnel: assumeViaTunnel,
-    );
-    state = state.copyWith(
-      firewallCheck: report.firewall,
-      externalIp: report.ipv4 ?? state.externalIp,
-    );
-    _appendLog(
-      'LEAK-TEST',
-      LogLevel.info,
-      'Проверка утечек: IPv4=${report.ipv4?.ip ?? 'нет'}, '
-          'IPv6=${report.ipv6Address ?? 'заблокирован'}, '
-          'DNS=${report.dns?.dnsIp ?? 'нет'} (${report.dns?.dnsGeo ?? ''}), '
-          'Firewall=${report.firewall.isBlockingActive ? 'активен' : 'не активен'}.',
-    );
-    return report;
+  void cancelLeakCheck() {
+    _leakCheck?.close();
+    _leakCheck = null;
+  }
+
+  Future<LeakCheckReport?> runLeakCheck() async {
+    cancelLeakCheck();
+    final session = _leakCheck = _newDiagnostic();
+    if (session == null) return null;
+    try {
+      final svcStatus = await _orchestrator.checkServiceStatus();
+      if (!ref.mounted || session.isClosed) return null;
+      state = state.copyWith(serviceStatus: svcStatus);
+      final report = await LeakCheckService.runLeakTest(
+        session: session,
+        settings: state.settings,
+        rules: state.rules,
+        firewallCheck: LeakCheckService.checkFirewallStatus(
+          serviceStatus: svcStatus,
+        ),
+        vpnConnected: state.runtime.phase.isActive,
+      );
+      if (!ref.mounted || session.isClosed) return null;
+      state = state.copyWith(
+        firewallCheck: report.firewall,
+        externalIp: report.ipv4,
+        clearExternalIp: report.ipv4 == null,
+      );
+      final review = report.hasDnsLeak || report.hasIpv6Leak;
+      _appendLog(
+        'LEAK-TEST',
+        review ? LogLevel.warn : LogLevel.info,
+        'Проверка соединения. IPv4 — ${report.ipv4 == null ? 'нет данных' : 'получен'}, '
+        'IPv6 — ${report.ipv6Address == null ? 'нет данных' : 'получен'}. '
+        'DNS-серверов обнаружено: ${report.dns?.servers.length ?? 0}.'
+        '${report.hasDnsLeak ? ' Проверьте DNS.' : ''}'
+        '${report.hasIpv6Leak ? ' Проверьте IPv6.' : ''}',
+      );
+      return report;
+    } finally {
+      session.close();
+      if (identical(_leakCheck, session)) _leakCheck = null;
+    }
   }
 
   /// Clean teardown when completely exiting `tros`: closes the tunnel and
@@ -883,50 +993,27 @@ class TrosController extends Notifier<TrosAppState> {
 
   Future<void> checkExternalIp() async {
     if (state.isCheckingIp) return;
-    final wasActiveAtStart = state.runtime.phase.isActive;
-    state = state.copyWith(isCheckingIp: true);
+    final session = _ipCheck = _newDiagnostic();
+    if (session == null) return;
+    state = state.copyWith(isCheckingIp: true, clearExternalIp: true);
     try {
-      int? proxyPort;
-      var assumeViaTunnel = false;
-      final activeCore = state.runtime.activeCore;
-      if (wasActiveAtStart && activeCore != null) {
-        if (activeCore == VpnCoreType.amneziaWg ||
-            state.runtime.activeMode == ConnectionMode.tun) {
-          // TUN / AmneziaWG routes the whole PC (including tros.exe) through
-          // the virtual adapter even when local mixed port is closed.
-          proxyPort = null;
-          assumeViaTunnel = true;
-        } else {
-          proxyPort = activeCore == VpnCoreType.xray
-              ? state.settings.mixedPort + 1
-              : state.settings.mixedPort;
-        }
-      }
-      final info = await IpCheckService.check(
-        localHttpProxyPort: proxyPort,
-        proxyUsername:
-            (proxyPort != null && state.settings.requireLocalProxyAuth)
-                ? InboundsHelper.defaultProxyUsername
-                : null,
-        proxyPassword:
-            (proxyPort != null && state.settings.requireLocalProxyAuth)
-                ? state.settings.effectiveProxyPassword
-                : null,
-        assumeViaTunnel: assumeViaTunnel,
-      );
-      if (state.runtime.phase.isActive != wasActiveAtStart) {
-        state = state.copyWith(isCheckingIp: false);
-        return;
-      }
+      final info = await session.check();
+      if (!ref.mounted || session.isClosed) return;
       state = state.copyWith(externalIp: info, isCheckingIp: false);
       _appendLog(
         'IP-CHECK',
         LogLevel.info,
-        'Внешний IP: ${info.ip} (${info.locationLabel.isEmpty ? 'N/A' : info.locationLabel}) [${info.viaProxy ? 'VIA TUNNEL' : 'DIRECT'}]',
+        info.viaProxy
+            ? 'Внешний IP получен через локальный прокси.'
+            : 'Внешний IP получен. Маршрут не подтверждён.',
       );
-    } catch (e) {
+    } catch (_) {
+      if (!ref.mounted || session.isClosed) return;
       state = state.copyWith(isCheckingIp: false);
-      _appendLog('IP-CHECK', LogLevel.warn, 'Не удалось определить внешний IP: $e');
+      _appendLog('IP-CHECK', LogLevel.warn, 'Не удалось определить внешний IP.');
+    } finally {
+      session.close();
+      if (identical(_ipCheck, session)) _ipCheck = null;
     }
   }
 

@@ -23,6 +23,9 @@ enum SetupIssue {
   service,
   missingService,
   download,
+  timeout,
+  cancelled,
+  wintun,
   verify,
   external,
   protection,
@@ -39,8 +42,7 @@ class SetupFailure implements Exception {
   final SetupPart? part;
 }
 
-/// Derived from the same resolver as the connection screen. A previously
-/// chosen manual set is a preference, never evidence of an installation.
+/// Only current files and the selected profile can require setup.
 class WindowsSetupPlan {
   WindowsSetupPlan({
     required this.installed,
@@ -74,13 +76,13 @@ class WindowsSetupPlan {
     return primary;
   }
 
-  Set<SetupPart> get automatic => {
-    SetupPart.service,
-    SetupPart.singBox,
-    SetupPart.xray,
-    SetupPart.mihomo,
-    ...requiredParts,
-  };
+  // On a fresh install cover the common protocols. Once there is a profile,
+  // provision just its dependencies. Extra cores stay available in Settings.
+  Set<SetupPart> get automatic {
+    final required = requiredParts;
+    if (required.any((part) => part.engine != null)) return required;
+    return {SetupPart.service, SetupPart.singBox, SetupPart.xray};
+  }
 
   Set<SetupPart> expand(Set<SetupPart> choices) => {
     ...requiredParts,
@@ -92,13 +94,6 @@ class WindowsSetupPlan {
       installed.any(
         (p) => p.engine != null && installed.containsAll(dependencies(p)),
       );
-
-  bool needsSetup(Set<SetupPart>? previous, {required bool restoring}) {
-    if (!ready) return true;
-    // Do not interrupt a working session after an update for an optional engine.
-    if (restoring) return false;
-    return !installed.containsAll(expand(previous ?? automatic));
-  }
 }
 
 /// Sequential by design. Only one elevation prompt can be outstanding, and
@@ -110,7 +105,16 @@ Future<void> installSetupParts({
 }) async {
   var plan = await scan();
   final targets = plan.expand(selected);
-  for (final part in SetupPart.values) {
+  // Dependencies first, then any explicitly selected extras. A failed
+  // optional download must not strand an otherwise usable profile.
+  final required = plan.requiredParts;
+  final order = <SetupPart>{
+    if (targets.contains(SetupPart.service)) SetupPart.service,
+    for (final part in SetupPart.values)
+      if (required.contains(part)) part,
+    ...SetupPart.values,
+  };
+  for (final part in order) {
     if (!targets.contains(part) || plan.installed.contains(part)) continue;
     if (part == SetupPart.amnezia) {
       throw const SetupFailure(SetupIssue.external, SetupPart.amnezia);
