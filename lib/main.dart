@@ -382,6 +382,14 @@ class _TrosAppState extends ConsumerState<TrosApp> with WidgetsBindingObserver {
         if (phase == UpdatePhase.exiting) _finishExit();
       });
     }
+    ref.listen(
+      trosProvider.select((s) => (s.runtime.downBytesPerSec,
+          s.runtime.upBytesPerSec, s.runtime.totalDownBytes, s.runtime.totalUpBytes)),
+      (_, _) {
+        final runtime = ref.read(trosProvider).runtime;
+        if (runtime.phase.isActive) _tray?.updateTraffic(runtime);
+      },
+    );
     // Only update native tray icon/menu when connection phase, active core, or
     // Kill Switch Hold-to-Stop lock changes (NOT every second on traffic telemetry).
     ref.listen(

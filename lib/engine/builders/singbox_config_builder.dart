@@ -20,16 +20,7 @@ import '../contracts/core_adapter.dart';
 class SingBoxSharedBuilder {
   const SingBoxSharedBuilder._();
 
-  static const basicAdDomains = [
-    'doubleclick.net',
-    'googlesyndication.com',
-    'googleadservices.com',
-    'adservice.google.com',
-    'mc.yandex.ru',
-    'an.yandex.ru',
-    'ads.vk.com',
-    'app-measurement.com',
-  ];
+  static const basicAdDomains = BuiltInRuleKeys.basicAdDomains;
 
   static const ruDomainSuffixes = ['.ru', '.su', '.rf', '.рф', '.xn--p1ai'];
 
@@ -39,6 +30,12 @@ class SingBoxSharedBuilder {
     'mihomo.exe',
     'tros-service.exe',
   ];
+
+  // Separate latency probes only need unrelated engines in rule mode.
+  static List<String> _bypassProcesses(AppSettings settings, String proxyTag) =>
+      settings.routingMode == RoutingMode.rule && !settings.killSwitch
+          ? coreBypassProcesses
+          : ['sing-box.exe', if (proxyTag == 'xray-socks') 'xray.exe', 'tros-service.exe'];
 
   /// Private LAN, link-local, multicast, and broadcast ranges excluded from
   /// `tun-in` routing when direct LAN access is enabled. Deliberately omits
@@ -268,7 +265,7 @@ class SingBoxSharedBuilder {
     // Core binaries (and ephemeral URL-test processes) must always resolve
     // via Direct DNS, never FakeIP or Remote DNS.
     dnsRules.add({
-      'process_name': coreBypassProcesses,
+      'process_name': _bypassProcesses(settings, proxyOutboundTag),
       'server': 'dns_direct',
     });
 
@@ -290,7 +287,7 @@ class SingBoxSharedBuilder {
         'server': 'dns_direct',
       });
     }
-    if (!settings.killSwitch) {
+    if (!settings.killSwitch && settings.routingMode == RoutingMode.rule) {
       dnsRules.add({
         'domain_suffix': DnsConfigCatalog.fakeIpSystemBypassSuffixes,
         'server': 'dns_direct',
@@ -311,7 +308,7 @@ class SingBoxSharedBuilder {
       });
     }
 
-    if (settings.routingMode == RoutingMode.rule) {
+    if (settings.routingMode != RoutingMode.direct) {
       final apps = _normalizedApps(settings);
       final sites = _partitionSiteEntries(settings.siteSplitEntries);
 
@@ -531,7 +528,7 @@ class SingBoxSharedBuilder {
       // hijack-dns so their connections and DNS queries cannot loop back
       // into the active TUN interface or receive FakeIP addresses.
       {
-        'process_name': coreBypassProcesses,
+        'process_name': _bypassProcesses(settings, proxyOutboundTag),
         'outbound': 'direct',
       },
       {
@@ -546,7 +543,7 @@ class SingBoxSharedBuilder {
       // Keep NTP (UDP:123, e.g. 162.159.200.123:123) and Windows NCSI probes
       // direct unless strict Kill Switch is enabled so clock sync never loops
       // or wastes proxy UDP tunnels.
-      if (!settings.killSwitch) ...[
+      if (!settings.killSwitch && settings.routingMode == RoutingMode.rule) ...[
         {
           'network': 'udp',
           'port': 123,
@@ -653,7 +650,7 @@ class SingBoxSharedBuilder {
 
     // Priority 3 (User): Ordered Routing Rules list (built-ins + custom rules
     // emitted in exact drag-and-drop order).
-    if (settings.routingMode == RoutingMode.rule) {
+    if (settings.routingMode != RoutingMode.direct) {
       if (!hasAdsInList && settings.blockAds) {
         if (ruleSets.geositeAdsSrs != null) {
           ensureLocalRuleSet('geosite-ads', ruleSets.geositeAdsSrs!);
@@ -772,13 +769,6 @@ class SingBoxSharedBuilder {
           'outbound': 'direct',
         });
       }
-    } else if (settings.routingMode == RoutingMode.global &&
-        hasLanInList &&
-        _isBuiltInEnabled(rules, BuiltInRuleKeys.lan, fallback: settings.bypassLan)) {
-      routeRules.add({
-        'ip_is_private': true,
-        'outbound': 'direct',
-      });
     }
 
     final finalOutbound =
@@ -921,6 +911,9 @@ class SingBoxConfigBuilder implements CoreConfigBuilder {
     AutoSelectPool? autoSelectPool,
     String? outboundBindInterface,
   }) {
+    if (settings.strictPrivacy) throw UnsupportedError('Strict privacy requires native Xray TUN');
+    rules = settings.effectiveRulesForCore(rules);
+    settings = settings.effectiveForCore;
     if (profile.protocol == VpnProtocol.raw && profile.rawConfig != null) {
       return ConfigBuildResult(
         coreType: VpnCoreType.singBox,

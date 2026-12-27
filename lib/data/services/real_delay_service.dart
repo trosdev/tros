@@ -870,7 +870,9 @@ class RealDelayService {
 
       final ephemeralClashSecret = ClashApiAuth.generateSecret();
       final ConfigBuildResult built = switch (resolvedCore) {
-        VpnCoreType.xray => const XrayConfigBuilder().build(
+        VpnCoreType.xray => XrayConfigBuilder(
+          versionText: await runner.queryVersion(coreType: resolvedCore, binaryPath: binaryPath),
+        ).build(
             profile: profile,
             settings: testSettings,
             rules: const [],
@@ -1112,7 +1114,7 @@ class RealDelayService {
       );
     }
 
-    // 6. Active TUN without local proxy / Clash API (AmneziaWG or Raw TUN):
+    // 6. Active TUN without local proxy / Clash API (native Xray, AmneziaWG or Raw TUN):
     //    probe directly through the active WinTUN interface with warm-up RTT.
     if (ctx.isTunActive) {
       final probe = await _probeDirectWarmRtt(

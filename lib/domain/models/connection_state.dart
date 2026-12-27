@@ -1,5 +1,6 @@
 import 'active_connection.dart';
 import 'app_settings.dart';
+import 'routing_rule.dart';
 import 'vpn_core_type.dart';
 
 /// Strict Finite State Machine phases for multi-core transitions.
@@ -33,12 +34,42 @@ class SpeedSample {
   final int upBytesPerSec;
 }
 
+/// Captured when the actual core becomes ready. Never infer the running
+/// topology from settings that might already refer to the next connection.
+class EngineSession {
+  const EngineSession({
+    required this.connectMs,
+    required this.selection,
+    required this.selectionEn,
+    this.bridgeReason,
+    this.fallbackFrom,
+    this.failure,
+    this.comparisonKey,
+    this.allowGateway = false,
+    this.managedTun = false,
+    this.hostMetrics = false,
+  });
+  final int connectMs;
+  final String selection, selectionEn;
+  final String? bridgeReason;
+  final VpnCoreType? fallbackFrom;
+  final StartFailure? failure;
+  final int? comparisonKey;
+  final bool allowGateway, managedTun, hostMetrics;
+}
+
+enum StartFailure { config, missing, port, startup }
+
 class VpnRuntimeState {
   const VpnRuntimeState({
     this.phase = VpnPhase.disconnected,
     this.activeProfileId,
     this.activeCore,
     this.activeMode,
+    this.nativeXrayTun = false,
+    this.activeDnsMode,
+    this.activeRoutingMode,
+    this.engineSession,
     this.connectedAt,
     this.activeConfigPath,
     this.activePid,
@@ -61,6 +92,14 @@ class VpnRuntimeState {
   final String? activeProfileId;
   final VpnCoreType? activeCore;
   final ConnectionMode? activeMode;
+  final bool nativeXrayTun;
+  final DnsMode? activeDnsMode;
+  final RoutingMode? activeRoutingMode;
+  final EngineSession? engineSession;
+
+  bool get supportsLiveConnections => phase.isActive && (
+      activeCore == VpnCoreType.singBox || activeCore == VpnCoreType.mihomo ||
+      activeCore == VpnCoreType.xray && activeMode == ConnectionMode.tun && !nativeXrayTun);
   final DateTime? connectedAt;
   final String? activeConfigPath;
   final int? activePid;
@@ -82,8 +121,10 @@ class VpnRuntimeState {
   Record get sessionKey => (
     phase,
     activeProfileId,
+    activeSpreadProfileIds.join('\u0000'),
     activeCore,
     activeMode,
+    nativeXrayTun,
     connectedAt,
     activePid,
   );
@@ -95,6 +136,10 @@ class VpnRuntimeState {
     VpnCoreType? activeCore,
     bool clearCore = false,
     ConnectionMode? activeMode,
+    bool? nativeXrayTun,
+    DnsMode? activeDnsMode,
+    RoutingMode? activeRoutingMode,
+    EngineSession? engineSession,
     DateTime? connectedAt,
     bool clearConnectedAt = false,
     String? activeConfigPath,
@@ -125,6 +170,10 @@ class VpnRuntimeState {
           clearProfile ? null : (activeProfileId ?? this.activeProfileId),
       activeCore: clearCore ? null : (activeCore ?? this.activeCore),
       activeMode: activeMode ?? this.activeMode,
+      nativeXrayTun: !clearCore && (nativeXrayTun ?? this.nativeXrayTun),
+      activeDnsMode: clearCore ? null : activeDnsMode ?? this.activeDnsMode,
+      engineSession: clearCore || phase == VpnPhase.connecting ? null : engineSession ?? this.engineSession,
+      activeRoutingMode: clearCore ? null : activeRoutingMode ?? this.activeRoutingMode,
       connectedAt:
           clearConnectedAt ? null : (connectedAt ?? this.connectedAt),
       activeConfigPath: clearConfigPath

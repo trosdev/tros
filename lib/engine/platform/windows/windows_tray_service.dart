@@ -5,6 +5,7 @@ import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../../../domain/models/connection_state.dart';
+import '../../../presentation/theme/tros_theme.dart' show formatBytes, formatSpeed;
 
 /// Native Windows System Tray controller using tray_manager 0.9 / nativeapi.
 /// Shows live status icon (idle vs active), tooltip, and menu:
@@ -121,6 +122,27 @@ class WindowsTrayService {
     } catch (_) {}
   }
 
+  String? _lastTooltip;
+
+  static String tooltip(VpnRuntimeState runtime, String status) {
+    if (!runtime.phase.isActive) return status;
+    final speeds = '↓ ${formatSpeed(runtime.downBytesPerSec)}   ↑ ${formatSpeed(runtime.upBytesPerSec)}';
+    final totals = 'Σ  ↓ ${formatBytes(runtime.totalDownBytes)}   ↑ ${formatBytes(runtime.totalUpBytes)}';
+    return '$status\n$speeds\n$totals';
+  }
+
+  /// Update just the tooltip, never rebuild the native menu on traffic ticks.
+  void updateTraffic(VpnRuntimeState runtime, {String? status}) {
+    if (!_initialized || _trayIcon == null) return;
+    final label = status ?? 'tros · Подключено (${runtime.activeCore?.badge ?? ''})';
+    final next = tooltip(runtime, label);
+    if (_lastTooltip == next) return;
+    try {
+      _trayIcon!.setTooltip(next);
+      _lastTooltip = next;
+    } catch (_) {}
+  }
+
   void updateState(
     VpnRuntimeState runtime, {
     bool holdToStopLocked = false,
@@ -133,7 +155,7 @@ class WindowsTrayService {
           ? 'tros · Подключено ($coreName)'
           : 'tros · ${runtime.phase.label}';
 
-      _trayIcon!.setTooltip(statusLine);
+      updateTraffic(runtime, status: statusLine);
       final targetIcon = active ? (_activeIcon ?? _idleIcon) : _idleIcon;
       if (targetIcon != null) {
         _trayIcon!.icon = targetIcon;

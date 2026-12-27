@@ -1,6 +1,7 @@
 enum RoutingMode {
   rule('rule', 'Умная', 'Локальные сайты напрямую, остальной трафик через туннель'),
   global('global', 'Весь трафик', 'Весь интернет-трафик через туннель'),
+  strict('strict', 'Строгая приватность', 'Только через защищённый туннель'),
   direct('direct', 'Напрямую', 'Без проксирования');
 
   const RoutingMode(this.id, this.badge, this.description);
@@ -388,7 +389,11 @@ class RoutingRule {
 
   /// Normalizes a Windows app/process entry to a clean case-insensitive
   /// basename (`discord.exe`, NEVER a brittle full path).
-  static String normalizeProcessName(String raw) {
+  static String normalizeProcessName(String raw) => processBasename(raw).toLowerCase();
+
+  /// Preserve the spelling the Windows picker returned. Xray process rules
+  /// use case-sensitive basenames, unlike our case-insensitive duplicate key.
+  static String processBasename(String raw) {
     var v = raw.trim();
     if (v.isEmpty) return '';
     if (v.startsWith('"') && v.endsWith('"') && v.length >= 2) {
@@ -399,7 +404,7 @@ class RoutingRule {
     if (lastSlash >= 0 && lastSlash + 1 < v.length) {
       v = v.substring(lastSlash + 1);
     }
-    return v.trim().toLowerCase();
+    return v.trim();
   }
 
   RoutingRule copyWith({

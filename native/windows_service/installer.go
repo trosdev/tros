@@ -187,8 +187,8 @@ func (ci *CoreInstaller) Install(ctx context.Context, coreType string) (InstallC
 	if ci.manager != nil {
 		st := ci.manager.Status()
 		needsStop := st.Running && (st.CoreType == core ||
-			(core == "sing-box" && st.CoreType == "xray") ||
-			(core == "wintun" && st.CoreType == "mihomo"))
+			(core == "sing-box" && st.CoreType == "xray" && !st.NativeXrayTun) ||
+			(core == "wintun" && (st.CoreType == "mihomo" || st.NativeXrayTun)))
 		if needsStop {
 			ci.manager.AddLog("INSTALLER", fmt.Sprintf("Остановка активного ядра %s перед обновлением %s...", st.CoreType, core))
 			ci.manager.Stop()
@@ -218,6 +218,11 @@ func (ci *CoreInstaller) installWintun(ctx context.Context, dir string) (Install
 
 	zipPath := filepath.Join(tmpDir, "wintun.zip")
 	gotHash, err := ci.downloadAndHash(ctx, wintunDownloadURL, zipPath)
+	if err != nil && ctx.Err() == nil && !errors.Is(err, ErrForbiddenRequest) {
+		// Some connections fail during TLS to www. Keep the same pinned
+		// archive, deadline and cancellation on the second official hostname.
+		gotHash, err = ci.downloadAndHash(ctx, "https://wintun.net/builds/wintun-0.14.1.zip", zipPath)
+	}
 	if err != nil {
 		return InstallCoreResponse{}, fmt.Errorf("download wintun: %w", err)
 	}

@@ -278,7 +278,7 @@ void main() {
         coreType: VpnCoreType
             .singBox, // telemetry API of the existing Xray TUN bridge
         controlPort: 19094,
-        onSample: (_, _) {},
+        onSample: (_) {},
         onConnections: (_) {},
       );
       await tester.pump(const Duration(seconds: 6));

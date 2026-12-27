@@ -29,6 +29,23 @@ class CoreDownloaderService {
       'https://www.wintun.net/builds/wintun-0.14.1.zip';
   static const wintunZipSha256 =
       '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51';
+  // amd64 DLL inside the pinned ZIP. The privileged service independently
+  // verifies the path, ACL and digest again just before starting Xray.
+  static const wintunAmd64Sha256 =
+      'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce';
+
+  static Future<bool> hasNativeWintun(String binaryPath) async {
+    final dll = File(p.join(p.dirname(binaryPath), 'wintun.dll'));
+    try {
+      if (await FileSystemEntity.type(dll.path, followLinks: false) !=
+          FileSystemEntityType.file || await dll.length() > (4 << 20)) {
+        return false;
+      }
+      return await computeFileSha256(dll.path) == wintunAmd64Sha256;
+    } on FileSystemException {
+      return false;
+    }
+  }
 
   CoreDownloaderService({Dio? dio})
       : _dio = dio ??

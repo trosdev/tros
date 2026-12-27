@@ -61,14 +61,14 @@ const (
 	fwpActionPermit uint32 = 0x00001002
 
 	// FWP_DATA_TYPE (fwptypes.h)
-	fwpEmpty         uint32 = 0
-	fwpUint8         uint32 = 1
-	fwpUint16        uint32 = 2
-	fwpUint32        uint32 = 3
-	fwpUint64        uint32 = 4
-	fwpByteBlobType  uint32 = 12
-	fwpV4AddrMask    uint32 = 0x100
-	fwpV6AddrMask    uint32 = 0x101
+	fwpEmpty        uint32 = 0
+	fwpUint8        uint32 = 1
+	fwpUint16       uint32 = 2
+	fwpUint32       uint32 = 3
+	fwpUint64       uint32 = 4
+	fwpByteBlobType uint32 = 12
+	fwpV4AddrMask   uint32 = 0x100
+	fwpV6AddrMask   uint32 = 0x101
 
 	// FWP_MATCH_TYPE (fwptypes.h)
 	fwpMatchEqual       uint32 = 0
@@ -372,7 +372,7 @@ type wfpBackend interface {
 	DeleteSubLayer(h wfpHandle, key windows.GUID) error
 	AddFilter(h wfpHandle, spec wfpFilterSpec) (uint64, error)
 	DeleteFilterByID(h wfpHandle, id uint64) error
-	ListProviderFilterIDs(h wfpHandle, providerKey windows.GUID, layers []windows.GUID) ([]uint64, error)
+	ListProviderFilterIDs(h wfpHandle, providerKey windows.GUID, layers []windows.GUID, includeInactive bool) ([]uint64, error)
 	ResolveInterfaceLuid(alias string) (uint64, error)
 }
 
@@ -404,14 +404,6 @@ func (e *wfpError) Error() string {
 	default:
 		return fmt.Sprintf("%s: WFP error 0x%08x (%v)", e.Op, e.Code, windows.Errno(e.Code))
 	}
-}
-
-func wfpErrCode(err error) uint32 {
-	var we *wfpError
-	if errors.As(err, &we) {
-		return we.Code
-	}
-	return 0
 }
 
 func wfpFreeMemory(ptrAddr unsafe.Pointer) {
@@ -780,7 +772,13 @@ func (win32WfpBackend) DeleteFilterByID(h wfpHandle, id uint64) error {
 	return nil
 }
 
-func (win32WfpBackend) ListProviderFilterIDs(h wfpHandle, providerKey windows.GUID, layers []windows.GUID) ([]uint64, error) {
+func (win32WfpBackend) ListProviderFilterIDs(h wfpHandle, providerKey windows.GUID, layers []windows.GUID, includeInactive bool) ([]uint64, error) {
+	// Recovery must also find stale disabled filters. Health checks must
+	// only count filters currently enforced by the filtering engine.
+	var flags uint32
+	if includeInactive {
+		flags = fwpFilterEnumFlagIncludeBoottime | fwpFilterEnumFlagIncludeDisabled
+	}
 	var allIDs []uint64
 	seen := make(map[uint64]bool)
 
@@ -790,7 +788,7 @@ func (win32WfpBackend) ListProviderFilterIDs(h wfpHandle, providerKey windows.GU
 			ProviderKey: &prov,
 			LayerKey:    layer,
 			EnumType:    fwpFilterEnumFullyContained,
-			Flags:       fwpFilterEnumFlagIncludeBoottime | fwpFilterEnumFlagIncludeDisabled,
+			Flags:       flags,
 			ActionMask:  fwpActionMaskAll,
 		}
 		var enumHandle windows.Handle

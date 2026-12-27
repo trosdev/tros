@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Версия релиза (например, v0.2.2-beta)"
+        description: "Версия релиза (например, v0.3.0-beta)"
         required: true
-        default: "v0.2.2-beta"
+        default: "v0.3.0-beta"
         type: string
 
 permissions:
@@ -212,7 +212,7 @@ jobs:
         run: flutter pub get --enforce-lockfile
 
       - name: Check updates, Windows component setup and network diagnostics
-        run: flutter test --no-pub test/app_update_test.dart test/windows_setup_test.dart test/network_diagnostics_test.dart
+        run: flutter test --no-pub test/app_update_test.dart test/windows_setup_test.dart test/network_diagnostics_test.dart test/xray_native_tun_test.dart test/stability_test.dart
 
       - name: Build Flutter application
         run: >-
@@ -438,9 +438,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $version = $env:TAG.Substring(1)
-          $base = '0.2.1-beta'
+          $base = '0.2.2-beta'
           $old = Join-Path $env:RUNNER_TEMP 'previous-setup.exe'
-          $expected = 'a55cf6681697bd8333cd98ad3497fbc622a3572995e42d7582c0c308bd6a9e5f'
+          $expected = 'b699ddef9477c27eeca84ca9c7f3955d5235cf796d664b23b85d794d033a1008'
           $url = "https://github.com/trosdev/tros/releases/download/v$base/tros-v$base-windows-x64-setup.exe"
           Invoke-WebRequest -Uri $url -OutFile $old -MaximumRetryCount 3 -TimeoutSec 90
           if ((Get-FileHash -LiteralPath $old).Hash -ne $expected) {
@@ -672,7 +672,7 @@ jobs:
           EOF
           printf '%s\n\n' "$CHANGES_EN" >> release-notes.md
           cat >> release-notes.md <<'EOF'
-          **Already using tros?** Choose **About → Check for updates**, or quit tros from the system tray and run the installer in the existing folder. During installation Kill Switch pauses and traffic may go directly. If v0.2.0-beta asks you to disconnect first, check the connection on Home after restarting.
+          **Already using tros?** Choose **About → Check for updates**, or quit tros from the system tray and run the installer in the existing folder. During installation Kill Switch pauses and traffic may go directly. Check the connection on Home after restarting.
 
           ### Downloads
 
@@ -706,7 +706,7 @@ jobs:
           EOF
           printf '%s\n\n' "$CHANGES_RU" >> release-notes.md
           cat >> release-notes.md <<'EOF'
-          **Уже пользуетесь tros?** Откройте **О программе → Проверить обновления** или завершите работу tros через трей и запустите установщик в прежней папке. Во время установки Kill Switch приостанавливается и трафик может идти напрямую. Если v0.2.0-beta попросит сначала отключиться, проверьте соединение на главной после перезапуска.
+          **Уже пользуетесь tros?** Откройте **О программе → Проверить обновления** или завершите работу tros через трей и запустите установщик в прежней папке. Во время установки Kill Switch приостанавливается и трафик может идти напрямую. После перезапуска проверьте соединение на главной.
 
           ### Загрузка
 

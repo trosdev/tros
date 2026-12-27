@@ -12,36 +12,24 @@ import '../../domain/models/server_profile.dart';
 import '../../domain/models/tls_tricks_config.dart';
 import '../../domain/models/vpn_core_type.dart';
 import '../../domain/models/vpn_protocol.dart';
+import '../../domain/models/xray_tun_plan.dart';
 import '../contracts/core_adapter.dart';
+import '../platform/windows/xray_tun_probe.dart';
 
 /// Generates isolated, modern Xray-core v25/v26 compliant JSON configs.
 /// First-class support for VLESS + REALITY + XTLS-Vision + XHTTP (+ XMUX extra)
 /// + VLESS Encryption + TLS Fragmentation dialerProxy + split Direct/Remote DNS
 /// + StatsService API. Zero silent direct leaks.
 class XrayConfigBuilder implements CoreConfigBuilder {
-  const XrayConfigBuilder();
+  const XrayConfigBuilder({this.tunPlan, this.versionText});
+  final String? versionText;
 
-  static const _privateCidrs = [
-    '127.0.0.0/8',
-    '10.0.0.0/8',
-    '172.16.0.0/12',
-    '192.168.0.0/16',
-    '169.254.0.0/16',
-    'fc00::/7',
-    'fe80::/10',
-    '::1/128',
-  ];
+  // The orchestrator resolves Auto using the installed binaries. Never
+  // guess that an unverified binary supports native Windows routing.
+  final XrayTunPlan? tunPlan;
 
-  static const _basicAdDomains = [
-    'domain:doubleclick.net',
-    'domain:googlesyndication.com',
-    'domain:googleadservices.com',
-    'domain:adservice.google.com',
-    'domain:mc.yandex.ru',
-    'domain:an.yandex.ru',
-    'domain:ads.vk.com',
-    'domain:app-measurement.com',
-  ];
+  static final _basicAdDomains =
+      BuiltInRuleKeys.basicAdDomains.map((d) => 'domain:$d').toList();
 
   @override
   VpnCoreType get coreType => VpnCoreType.xray;
@@ -58,6 +46,17 @@ class XrayConfigBuilder implements CoreConfigBuilder {
     AutoSelectPool? autoSelectPool,
     String? outboundBindInterface,
   }) {
+    rules = settings.effectiveRulesForCore(rules);
+    settings = settings.effectiveForCore;
+    final plan = tunPlan ?? XrayTunPlan.resolve(
+      core: coreType,
+      profile: profile,
+      settings: settings,
+      rules: rules,
+      hasChainOrPool: chain?.isNotEmpty == true || autoSelectPool?.isMultiNode == true,
+      nativeInstalled: false,
+    );
+    if (plan.blocked) throw UnsupportedError(plan.reason!);
     if (profile.protocol == VpnProtocol.raw && profile.rawConfig != null) {
       return ConfigBuildResult(
         coreType: VpnCoreType.xray,
@@ -67,7 +66,12 @@ class XrayConfigBuilder implements CoreConfigBuilder {
     }
 
     final warnings = <String>[];
-    final isTunBacked = settings.connectionMode == ConnectionMode.tun;
+    final isTunBacked = plan.bridge;
+    final fake = plan.native && settings.dnsMode == DnsMode.fakeIp;
+    final dual = plan.native && settings.ipv6Mode != Ipv6Mode.disable;
+    final probeHost = XrayTunProbe.target(settings.connectionTestUrl).host;
+    final lanBypass = rules.where((r) => r.builtInKey == BuiltInRuleKeys.lan)
+        .firstOrNull?.enabled ?? settings.bypassLan;
     final pwd = settings.effectiveProxyPassword;
     final authAccounts = [
       {
@@ -83,7 +87,32 @@ class XrayConfigBuilder implements CoreConfigBuilder {
 
     final inbounds = <Map<String, dynamic>>[];
 
-    if (isTunBacked) {
+    if (plan.native) {
+      inbounds.add({
+        'tag': 'tun-in',
+        'protocol': 'tun',
+        'settings': {
+          'name': XrayTunPlan.interfaceName,
+          'mtu': settings.tunMtu,
+          'gateway': ['${XrayTunPlan.address}/30', if (dual) 'fd74:726f:7300::1/126'],
+          'dns': [XrayTunPlan.dnsAddress],
+          'autoSystemRoutingTable': ['0.0.0.0/0', if (dual) '::/0'],
+          'autoOutboundsInterface': 'auto',
+          // Xray owns transient filters only while running. The persistent
+          // user preference for tros Kill Switch is handled by the planner.
+          'autoSystemWfpBlockLeak': [
+            lanBypass ? 'allexceptlan' : 'all',
+            'dns', 'misconfigtun',
+          ],
+        },
+        if (settings.sniffingEnabled)
+          'sniffing': {
+            'enabled': true,
+            'destOverride': [if (fake) 'fakedns', 'http', 'tls', 'quic'],
+            'routeOnly': !fake,
+          },
+      });
+    } else if (isTunBacked) {
       // In TUN mode, sing-box pre-core owns all user-facing inbounds (TUN,
       // optional local mixed, authenticated LAN sharing, and direct port) and
       // already performs 100% of sniffing/routing/FakeIP reverse-mapping.
@@ -319,19 +348,19 @@ class XrayConfigBuilder implements CoreConfigBuilder {
       ?exitOutbound,
       mainOutbound,
       ...proxyChainHops,
-      {
+      if (plan.native)
+        {
+          'tag': 'dns-out',
+          'protocol': 'dns',
+          'settings': {'nonIPQuery': 'drop'},
+        },
+      if (!plan.native || lanBypass ||
+          (settings.routingMode == RoutingMode.rule && !settings.killSwitch)) {
         'tag': 'direct',
         'protocol': 'freedom',
         'settings': <String, dynamic>{},
         'streamSettings': {
           'sockopt': {'domainStrategy': directDomainStrategy},
-        },
-      },
-      {
-        'tag': 'block',
-        'protocol': 'blackhole',
-        'settings': {
-          'response': {'type': 'http'},
         },
       },
     ];
@@ -360,7 +389,12 @@ class XrayConfigBuilder implements CoreConfigBuilder {
         'inboundTag': ['api-in'],
         'outboundTag': 'api',
       },
-      if (isTunBacked) ...[
+      if (plan.native) ...[
+        // The resolver and server use numeric IPv4 addresses. No direct
+        // bootstrap or fallback to the Windows resolver is necessary.
+        {'inboundTag': ['dns-internal'], 'outboundTag': effectiveProxyTag},
+        {'inboundTag': ['tun-in'], 'port': '53', 'outboundTag': 'dns-out'},
+      ] else if (isTunBacked) ...[
         // Ensure Xray's own internal DNS queries (resolving the server's
         // hostname in TUN mode) ALWAYS exit directly and never loop back into
         // `outbounds[0]` (`proxy`), preventing bootstrap deadlocks.
@@ -430,7 +464,7 @@ class XrayConfigBuilder implements CoreConfigBuilder {
 
       // Keep NTP (UDP:123) and Windows NCSI connectivity probes direct unless
       // strict Kill Switch is enabled.
-      if (!settings.killSwitch) {
+      if (!settings.killSwitch && !plan.native && settings.routingMode == RoutingMode.rule) {
         routingRules.add({
           'type': 'field',
           'network': 'udp',
@@ -459,6 +493,16 @@ class XrayConfigBuilder implements CoreConfigBuilder {
           'network': 'udp',
           'port': '443',
           'outboundTag': 'block',
+        });
+      }
+
+      if (plan.native && settings.routingMode == RoutingMode.rule &&
+          settings.splitTunnelMode != SplitTunnelMode.disabled &&
+          settings.splitTunnelApps.isNotEmpty) {
+        routingRules.add({
+          'process': _processNames(settings.splitTunnelApps),
+          'outboundTag': settings.splitTunnelMode == SplitTunnelMode.include
+              ? effectiveProxyTag : 'direct',
         });
       }
 
@@ -504,19 +548,16 @@ class XrayConfigBuilder implements CoreConfigBuilder {
       final hasLanInList = rules.any((r) => r.builtInKey == BuiltInRuleKeys.lan);
       final hasRuInList = rules.any((r) => r.builtInKey == BuiltInRuleKeys.ru);
       final hasAdsInList = rules.any((r) => r.builtInKey == BuiltInRuleKeys.ads);
-      final lanRule =
-          rules.where((r) => r.builtInKey == BuiltInRuleKeys.lan).firstOrNull;
-      final lanBypassOn = lanRule != null ? lanRule.enabled : settings.bypassLan;
 
       if (!hasLanInList && settings.bypassLan) {
         routingRules.add({
           'type': 'field',
-          'ip': _privateCidrs,
+          'ip': BuiltInRuleKeys.lanCidrs,
           'outboundTag': 'direct',
         });
       }
 
-      if (settings.routingMode == RoutingMode.rule) {
+      if (settings.routingMode != RoutingMode.direct) {
         if (!hasAdsInList && settings.blockAds) {
           routingRules.add({
             'type': 'field',
@@ -619,14 +660,6 @@ class XrayConfigBuilder implements CoreConfigBuilder {
             });
           }
         }
-      } else if (settings.routingMode == RoutingMode.global &&
-          hasLanInList &&
-          lanBypassOn) {
-        routingRules.add({
-          'type': 'field',
-          'ip': BuiltInRuleKeys.lanCidrs,
-          'outboundTag': 'direct',
-        });
       }
     }
 
@@ -635,11 +668,28 @@ class XrayConfigBuilder implements CoreConfigBuilder {
             (settings.routingMode == RoutingMode.rule &&
                 settings.hasIncludeSplitTunnel));
 
-    if (defaultDirect) {
+    if (plan.native) {
+      routingRules.add({
+        'inboundTag': ['tun-in'],
+        'outboundTag': defaultDirect ? 'direct' : effectiveProxyTag,
+      });
+    } else if (defaultDirect) {
       routingRules.add({
         'type': 'field',
         'network': 'tcp,udp',
         'outboundTag': 'direct',
+      });
+    }
+
+    // Only attach a sink when a rule uses it. A freedom outbound can
+    // resolve blocked domains, and is forbidden by the strict service scope.
+    if (routingRules.any((rule) => rule['outboundTag'] == 'block')) {
+      outbounds.add({
+        'tag': 'block',
+        'protocol': 'blackhole',
+        'settings': {
+          'response': {'type': 'http'},
+        },
       });
     }
 
@@ -658,7 +708,23 @@ class XrayConfigBuilder implements CoreConfigBuilder {
     final List<dynamic> dnsServers;
     final String effectiveQueryStrategy;
 
-    if (isTunBacked) {
+    if (plan.native) {
+      final remote = _normalizeXrayDns(settings.remoteDns);
+      // The health check must receive a real A record even with FakeDNS.
+      dnsServers = fake ? [
+        {
+          'address': remote,
+          'domains': ['full:$probeHost', ...DnsConfigCatalog.fakeIpStunBypassDomains.map((d) => 'full:$d')],
+          'skipFallback': true,
+        },
+        'fakedns',
+      ] : [remote];
+      effectiveQueryStrategy = !dual ? 'UseIPv4' : switch (settings.effectiveRemoteDnsStrategy) {
+        'ipv4_only' => 'UseIPv4',
+        'ipv6_only' => 'UseIPv6',
+        _ => 'UseIP',
+      };
+    } else if (isTunBacked) {
       // In TUN mode, Xray only needs direct DNS to resolve its own outbound
       // proxy server hostname(s); sing-box pre-core handles all user DNS/FakeIP.
       dnsServers = <dynamic>[
@@ -741,7 +807,12 @@ class XrayConfigBuilder implements CoreConfigBuilder {
           'statsOutboundDownlink': true,
         },
       },
+      if (fake) 'fakedns': [
+        {'ipPool': '198.18.0.0/15', 'poolSize': 32768},
+        if (dual) {'ipPool': 'fd74:726f:7301::/96', 'poolSize': 32768},
+      ],
       'dns': {
+        if (plan.native) 'disableFallbackIfMatch': true,
         'tag': 'dns-internal',
         'servers': dnsServers,
         'queryStrategy': effectiveQueryStrategy,
@@ -750,7 +821,7 @@ class XrayConfigBuilder implements CoreConfigBuilder {
       'outbounds': outbounds,
       'routing': {
         'domainStrategy': !isTunBacked && settings.resolveDestination
-            ? 'IPIfNonMatch'
+            ? (plan.native ? 'IPOnDemand' : 'IPIfNonMatch')
             : 'AsIs',
         'rules': routingRules,
       },
@@ -887,143 +958,84 @@ class XrayConfigBuilder implements CoreConfigBuilder {
         (profMux != null ? profMux['enabled'] != false : settings.muxEnabled);
     final muxConcurrency =
         (profMux?['max_connections'] as num?)?.toInt().clamp(1, 128) ?? 8;
-    final mux = muxEnabledForNode
+    // Modern Xray rejects the old single-element vnext/servers wrappers.
+    // Keep the previous encoding for older installations, including probes.
+    final legacyMux = muxEnabledForNode
         ? {'enabled': true, 'concurrency': muxConcurrency}
         : {'enabled': false};
+    final modern = settings.connectionMode == ConnectionMode.tun &&
+        (tunPlan?.native ?? settings.xrayTunMode == XrayTunMode.native) ||
+        XrayTunPlan.supportedVersion(versionText);
+
+    Map<String, dynamic> endpoint(
+      String protocol, {
+      Map<String, dynamic> fields = const {},
+      Map<String, dynamic> user = const {},
+    }) {
+      final useVnext = protocol == 'vless' || protocol == 'vmess';
+      final server = {'address': p.address, 'port': p.port, ...fields};
+      return {
+        'tag': tag,
+        'protocol': protocol,
+        'settings': modern
+            ? {
+                ...server,
+                ...user,
+                if (useVnext && muxEnabledForNode)
+                  'multiplex': {'maxInnerConns': muxConcurrency},
+              }
+            : {
+                (useVnext ? 'vnext' : 'servers'): [
+                  {
+                    ...server,
+                    if (user.isNotEmpty) 'users': [user],
+                  },
+                ],
+              },
+        if (protocol != 'socks')
+          'streamSettings': streamSettings
+        else if (dialerProxy != null && dialerProxy.isNotEmpty)
+          'streamSettings': {
+            'sockopt': {'dialerProxy': dialerProxy},
+          },
+        if (!modern && (useVnext || protocol == 'trojan')) 'mux': legacyMux,
+      };
+    }
 
     switch (p.protocol) {
       case VpnProtocol.vless:
-        // Xray-core's `xtls-rprx-vision` rejects UDP/443 (QUIC) on the client
-        // side by default, causing browsers to retry QUIC 6-8 times on the
-        // same loopback UDP socket before falling back to TCP. Unless the user
-        // explicitly enabled `BlockQuicMode.always`, map `xtls-rprx-vision` ->
-        // `xtls-rprx-vision-udp443` (wire-identical to `xtls-rprx-vision` on
-        // the server, only lifts client-side UDP/443 rejection for XUDP).
+        // The udp443 suffix is client-side only. Preserve the server's
+        // Vision flow, unless the user explicitly blocks QUIC.
         final effectiveFlow = (p.flow == 'xtls-rprx-vision' &&
                 settings.blockQuicMode != BlockQuicMode.always)
             ? 'xtls-rprx-vision-udp443'
             : p.flow;
-        return {
-          'tag': tag,
-          'protocol': 'vless',
-          'settings': {
-            'vnext': [
-              {
-                'address': p.address,
-                'port': p.port,
-                'users': [
-                  {
-                    'id': p.uuidOrPassword,
-                    'encryption': p.encryption.isEmpty ? 'none' : p.encryption,
-                    if (effectiveFlow.isNotEmpty) 'flow': effectiveFlow,
-                  },
-                ],
-              },
-            ],
-          },
-          'streamSettings': streamSettings,
-          'mux': mux,
-        };
+        return endpoint('vless', user: {
+          'id': p.uuidOrPassword,
+          'encryption': p.encryption.isEmpty ? 'none' : p.encryption,
+          if (effectiveFlow.isNotEmpty) 'flow': effectiveFlow,
+        });
 
       case VpnProtocol.vmess:
-        return {
-          'tag': tag,
-          'protocol': 'vmess',
-          'settings': {
-            'vnext': [
-              {
-                'address': p.address,
-                'port': p.port,
-                'users': [
-                  {
-                    'id': p.uuidOrPassword,
-                    'security': p.encryption.isEmpty ? 'auto' : p.encryption,
-                    'alterId': (p.extraParams['alterId'] as num?)?.toInt() ?? 0,
-                  },
-                ],
-              },
-            ],
-          },
-          'streamSettings': streamSettings,
-          'mux': mux,
-        };
+        return endpoint('vmess', user: {
+          'id': p.uuidOrPassword,
+          'security': p.encryption.isEmpty ? 'auto' : p.encryption,
+          if (!modern) 'alterId': (p.extraParams['alterId'] as num?)?.toInt() ?? 0,
+        });
 
       case VpnProtocol.trojan:
-        return {
-          'tag': tag,
-          'protocol': 'trojan',
-          'settings': {
-            'servers': [
-              {
-                'address': p.address,
-                'port': p.port,
-                'password': p.uuidOrPassword,
-              },
-            ],
-          },
-          'streamSettings': streamSettings,
-          'mux': mux,
-        };
+        return endpoint('trojan', fields: {'password': p.uuidOrPassword});
 
       case VpnProtocol.shadowsocks:
-        return {
-          'tag': tag,
-          'protocol': 'shadowsocks',
-          'settings': {
-            'servers': [
-              {
-                'address': p.address,
-                'port': p.port,
-                'method': p.ssMethod,
-                'password': p.uuidOrPassword,
-              },
-            ],
-          },
-          'streamSettings': streamSettings,
-        };
+        return endpoint('shadowsocks', fields: {
+          'method': p.ssMethod, 'password': p.uuidOrPassword,
+        });
 
       case VpnProtocol.socks:
-        final user = p.extraParams['username']?.toString() ?? '';
-        return {
-          'tag': tag,
-          'protocol': 'socks',
-          'settings': {
-            'servers': [
-              {
-                'address': p.address,
-                'port': p.port,
-                if (user.isNotEmpty)
-                  'users': [
-                    {'user': user, 'pass': p.uuidOrPassword},
-                  ],
-              },
-            ],
-          },
-          if (dialerProxy != null && dialerProxy.isNotEmpty)
-            'streamSettings': {
-              'sockopt': {'dialerProxy': dialerProxy},
-            },
-        };
-
       case VpnProtocol.http:
         final user = p.extraParams['username']?.toString() ?? '';
-        return {
-          'tag': tag,
-          'protocol': 'http',
-          'settings': {
-            'servers': [
-              {
-                'address': p.address,
-                'port': p.port,
-                if (user.isNotEmpty)
-                  'users': [
-                    {'user': user, 'pass': p.uuidOrPassword},
-                  ],
-              },
-            ],
-          },
-          'streamSettings': streamSettings,
-        };
+        return endpoint(p.protocol == VpnProtocol.socks ? 'socks' : 'http',
+            user: user.isEmpty ? const {} : {'user': user, 'pass': p.uuidOrPassword});
 
       case VpnProtocol.hysteria2:
       case VpnProtocol.tuic:
@@ -1276,6 +1288,18 @@ class XrayConfigBuilder implements CoreConfigBuilder {
     return candidate;
   }
 
+  static List<String> _processNames(List<String> values) {
+    final names = <String>{};
+    for (final raw in values) {
+      final name = RoutingRule.processBasename(raw)
+          .replaceFirst(RegExp(r'\.exe$', caseSensitive: false), '');
+      if (name.isEmpty) continue;
+      names.add(name);
+      names.add(name.toLowerCase());
+    }
+    return names.toList();
+  }
+
   Map<String, dynamic>? _mapRule(
     RoutingRule rule, {
     required String proxyOutboundTag,
@@ -1309,6 +1333,7 @@ class XrayConfigBuilder implements CoreConfigBuilder {
           'outboundTag': outboundTag,
         };
       case RuleMatchType.processName:
+        return {'process': _processNames(values), 'outboundTag': outboundTag};
       case RuleMatchType.ruleSetUrl:
         return null;
     }

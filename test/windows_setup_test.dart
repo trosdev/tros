@@ -205,30 +205,25 @@ void main() {
     expect(clash.automatic, {service, mihomo});
   });
 
-  test(
-    'Xray in TUN mode needs sing-box and service. Proxy can use Xray alone',
-    () {
-      const profile = CoreResolution(
-        primaryCore: VpnCoreType.xray,
-        reason: 'XHTTP',
-      );
-      final tun = WindowsSetupPlan(
-        installed: {service, xray},
-        tun: true,
+  test('Xray dependencies match the actual path and never spill into proxy mode', () {
+    const profile = CoreResolution(primaryCore: VpnCoreType.xray, reason: 'VLESS');
+    for (final (tun, native, expected) in [
+      (true, false, {service, sing, xray}),
+      (true, true, {service, xray}),
+      (false, false, {xray}),
+    ]) {
+      final plan = WindowsSetupPlan(
+        installed: {if (tun) service, xray},
+        tun: tun,
+        nativeXray: native,
         resolution: profile,
       );
-      expect(tun.requiredParts, {service, sing, xray});
-      expect(tun.ready, isFalse);
-      final proxy = WindowsSetupPlan(
-        installed: {xray},
-        tun: false,
-        resolution: profile,
-      );
-      expect(proxy.ready, isTrue);
-      expect(proxy.dependencies(awg), {service, awg});
-      expect(proxy.automatic, {xray});
-    },
-  );
+      expect(plan.requiredParts, expected);
+      expect(plan.automatic, expected);
+      expect(plan.ready, native || !tun);
+      expect(plan.dependencies(awg), {service, awg});
+    }
+  });
 
   test(
     'existing compatible fallback is accepted without requiring AmneziaWG',
@@ -272,9 +267,12 @@ void main() {
     );
     expect(app.setupPlan.tun, isTrue);
     expect(app.setupPlan.installed, isEmpty);
-    expect(app.copyWith(serviceRegistered: true).setupPlan.installed, {
-      service,
-    });
+    expect(app.copyWith(serviceRegistered: true).setupPlan.installed, isEmpty);
+    expect(app.copyWith(
+      serviceRegistered: true,
+      serviceStatus: const TrosServiceStatus(reachable: true, elevated: true,
+          version: WindowsServiceClient.expectedServiceVersion),
+    ).setupPlan.installed, {service});
     expect(
       app
           .copyWith(
@@ -412,7 +410,8 @@ void main() {
       settings: const AppSettings(connectionMode: ConnectionMode.tun),
       coreBinaries: [binary],
     );
-    expect(app.needsWintun, isTrue);
+    expect(app.needsWintunFor(VpnCoreType.mihomo), isTrue);
+    expect(app.needsWintunFor(VpnCoreType.xray), isFalse);
     expect(app.setupPlan.installed, isNot(contains(mihomo)));
     expect(
       app
@@ -436,7 +435,7 @@ void main() {
       serviceStatus: TrosServiceStatus(
         reachable: true,
         elevated: true,
-        version: '1.5.1',
+        version: WindowsServiceClient.expectedServiceVersion,
       ),
       coreBinaries: [
         CoreBinaryStatus(
@@ -449,14 +448,19 @@ void main() {
     );
     expect(app.setupPlan.ready, isTrue);
     expect(app.connectionAllowed, isFalse);
+    expect(app.copyWith(serviceStatus: const TrosServiceStatus(
+        reachable: true, elevated: true, version: WindowsServiceClient.expectedServiceVersion,
+        killSwitch: true, killSwitchBackend: 'wfp', killSwitchFilters: 0)).connectionAllowed, isFalse);
     expect(
       app
           .copyWith(
             serviceStatus: const TrosServiceStatus(
               reachable: true,
               elevated: true,
-              version: '1.5.1',
+              version: WindowsServiceClient.expectedServiceVersion,
               killSwitch: true,
+              killSwitchBackend: 'wfp',
+              killSwitchFilters: 10,
             ),
           )
           .connectionAllowed,

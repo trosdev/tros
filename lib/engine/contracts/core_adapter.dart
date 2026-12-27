@@ -8,6 +8,7 @@ import '../../domain/models/chain_config.dart';
 import '../../domain/models/routing_rule.dart';
 import '../../domain/models/server_profile.dart';
 import '../../domain/models/vpn_core_type.dart';
+import '../../domain/models/xray_tun_plan.dart';
 
 /// Isolated directories and paths for a single core execution.
 /// Guarantees sing-box, Xray, AmneziaWG, and Mihomo NEVER touch each other's
@@ -68,6 +69,10 @@ class CoreBinaryStatus {
   final bool missingWintun;
 
   bool get isInstalled => resolvedPath != null;
+
+  bool get readyForNativeXray =>
+      coreType == VpnCoreType.xray && isInstalled && readyForService &&
+      !missingWintun && XrayTunPlan.supportedVersion(versionText);
 }
 
 class CoreValidationResult {

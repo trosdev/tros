@@ -40,7 +40,12 @@ type StartCoreRequest struct {
 	PreCoreReadyPort int      `json:"preCoreReadyPort,omitempty"`
 
 	// Optional WinTUN adapter name (defaults to "tros-tun" when TUN is used)
-	TunInterface string `json:"tunInterface,omitempty"`
+	TunInterface      string `json:"tunInterface,omitempty"`
+	NativeSession     string `json:"nativeSession,omitempty"`
+	RunToken          string `json:"runToken,omitempty"` // 1.6.2 ownership for bridge, direct and AWG
+	StrictPrivacy     bool   `json:"strictPrivacy,omitempty"`
+	RequireKillSwitch bool   `json:"requireKillSwitch,omitempty"`
+	dualStack         bool
 
 	// AmneziaWG native tunnel service mode
 	AwgTunnelName string `json:"awgTunnelName,omitempty"`
@@ -48,12 +53,12 @@ type StartCoreRequest struct {
 }
 
 const (
-	defaultTunInterfaceName  = "tros-tun"
-	defaultTunIPv4Address    = "172.19.0.1"
-	awgInstallTimeout        = 15 * time.Second
-	awgUninstallTimeout      = 12 * time.Second
-	awgTransferTimeout       = 5 * time.Second
-	defaultGracefulStopWait  = 1000 * time.Millisecond
+	defaultTunInterfaceName = "tros-tun"
+	defaultTunIPv4Address   = "172.19.0.1"
+	awgInstallTimeout       = 15 * time.Second
+	awgUninstallTimeout     = 12 * time.Second
+	awgTransferTimeout      = 5 * time.Second
+	defaultGracefulStopWait = 1000 * time.Millisecond
 )
 
 type awgTunnelState struct {
@@ -63,11 +68,12 @@ type awgTunnelState struct {
 }
 
 type managedProc struct {
-	cmd       *exec.Cmd
-	tag       string
-	pid       int
-	done      chan struct{}
-	pipesDone chan struct{}
+	jobAssigned bool
+	cmd         *exec.Cmd
+	tag         string
+	pid         int
+	done        chan struct{}
+	pipesDone   chan struct{}
 
 	outMu       sync.Mutex
 	recentLines []string
@@ -128,39 +134,52 @@ type LogItem struct {
 }
 
 type ManagerStatus struct {
-	Running           bool   `json:"running"`
-	CoreType          string `json:"coreType,omitempty"`
-	PIDs              []int  `json:"pids,omitempty"`
-	AwgTunnel         string `json:"awgTunnel,omitempty"`
-	KillSwitch        bool   `json:"killSwitch"`
-	KillSwitchBackend string `json:"killSwitchBackend,omitempty"`
-	KillSwitchFilters int    `json:"killSwitchFilters,omitempty"`
-	Elevated          bool   `json:"elevated"`
-	Version           string `json:"version"`
-	LastError         string `json:"lastError,omitempty"`
+	StrictPrivacy      bool   `json:"strictPrivacy"`
+	ProtectionVerified bool   `json:"protectionVerified"`
+	NativeXrayTun      bool   `json:"nativeXrayTun,omitempty"`
+	NativeSession      string `json:"nativeSession,omitempty"`
+	RunToken           string `json:"runToken,omitempty"`
+	Running            bool   `json:"running"`
+	CoreType           string `json:"coreType,omitempty"`
+	PIDs               []int  `json:"pids,omitempty"`
+	AwgTunnel          string `json:"awgTunnel,omitempty"`
+	KillSwitch         bool   `json:"killSwitch"`
+	KillSwitchBackend  string `json:"killSwitchBackend,omitempty"`
+	KillSwitchFilters  int    `json:"killSwitchFilters,omitempty"`
+	Elevated           bool   `json:"elevated"`
+	Version            string `json:"version"`
+	LastError          string `json:"lastError,omitempty"`
 }
 
 type AwgTransferStats struct {
-	Active  bool  `json:"active"`
-	RxBytes int64 `json:"rxBytes"`
-	TxBytes int64 `json:"txBytes"`
+	Active      bool  `json:"active"`
+	Unavailable bool  `json:"unavailable,omitempty"`
+	RxBytes     int64 `json:"rxBytes"`
+	TxBytes     int64 `json:"txBytes"`
 }
 
 type CoreManager struct {
-	mu                sync.Mutex
-	runID             uint64
-	activeRunID       atomic.Uint64
-	activeCore        string
-	activeTunName     string
-	job               *JobObject
-	procs             []*managedProc
-	awgBinary         string
-	awgTunnel         string
-	awgSafeConf       string
-	lastError         string
-	lastStopTime      time.Time
-	lastStoppedHadTun bool
-	killSwitch        *KillSwitch
+	mu                 sync.Mutex
+	runID              uint64
+	activeRunID        atomic.Uint64
+	activeCore         string
+	activeTunName      string
+	nativeSession      string
+	runToken           string
+	bootstrapDNS       []string
+	scope              KillSwitchConfig
+	protectionVerified bool
+	flushNativeDNS     func() bool
+	job                *JobObject
+	procs              []*managedProc
+	awgBinary          string
+	awgTunnel          string
+	awgSafeConf        string
+	awgTransition      bool
+	lastError          string
+	lastStopTime       time.Time
+	lastStoppedHadTun  bool
+	killSwitch         *KillSwitch
 
 	// Overridable timing & OS network hooks for deterministic unit tests.
 	tunExistsFn         func(name string) bool
@@ -170,6 +189,7 @@ type CoreManager struct {
 	tunStableWindow     time.Duration
 	gracefulStopTimeout time.Duration
 	awgStateFilePath    string
+	removeAwgServiceFn  func(string)
 	awgCmdRunnerFn      func(ctx context.Context, binary string, args ...string) ([]byte, error)
 
 	logMu   sync.Mutex
@@ -181,6 +201,7 @@ func NewCoreManager(ks *KillSwitch) *CoreManager {
 	return &CoreManager{
 		killSwitch:          ks,
 		logs:                make([]LogItem, 0, 512),
+		removeAwgServiceFn:  removeOrphanAwgWindowsService,
 		tunExistsFn:         hasNetworkInterface,
 		ipv4ConflictFn:      findConflictingIPv4Interface,
 		tunSettleWait:       400 * time.Millisecond,
@@ -197,6 +218,10 @@ func (m *CoreManager) AddLog(source, msg string) {
 	}
 	m.logMu.Lock()
 	defer m.logMu.Unlock()
+	m.appendLogLocked(source, msg)
+}
+
+func (m *CoreManager) appendLogLocked(source, msg string) {
 	m.nextSeq++
 	m.logs = append(m.logs, LogItem{
 		Seq:     m.nextSeq,
@@ -219,10 +244,13 @@ func (m *CoreManager) ClearLogs() {
 }
 
 func (m *CoreManager) addLogForRun(runID uint64, source, msg string) {
-	if m.activeRunID.Load() != runID {
-		return
+	// Validate the producer inside the same critical section as the append.
+	// A Stop/ClearLogs between a precheck and AddLog used to leak old lines.
+	m.logMu.Lock()
+	defer m.logMu.Unlock()
+	if msg = strings.TrimSpace(msg); m.activeRunID.Load() == runID && msg != "" {
+		m.appendLogLocked(source, msg)
 	}
-	m.AddLog(source, msg)
 }
 
 func (m *CoreManager) LogsSince(since int64) []LogItem {
@@ -240,21 +268,49 @@ func (m *CoreManager) LogsSince(since int64) []LogItem {
 func (m *CoreManager) Status() ManagerStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.statusLocked()
+	return m.verifiedStatusLocked()
 }
 
-func (m *CoreManager) ActiveTunInterface() string {
+// Keep a single owner across both halves of a /logs response.
+func (m *CoreManager) poll(since int64) ([]LogItem, ManagerStatus) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.activeTunName != "" {
-		return m.activeTunName
+	return m.LogsSince(since), m.verifiedStatusLocked()
+}
+
+func (m *CoreManager) verifiedStatusLocked() ManagerStatus {
+	st := m.statusLocked()
+	if st.KillSwitch && !m.killSwitch.verified(m.scope.TunInterface) {
+		// Keep the enabled flag so recovery can still disable an inconsistent
+		// session. Never report stale cached filters as verified protection.
+		st.KillSwitchFilters = 0
+		st.ProtectionVerified = false
 	}
-	return m.awgTunnel
+	return st
 }
 
 func (m *CoreManager) Start(req StartCoreRequest) (ManagerStatus, error) {
 	if err := validateStartRequest(&req); err != nil {
 		return ManagerStatus{}, err
+	}
+	if err := checkNativeXrayRequest(req); err != nil {
+		return ManagerStatus{}, err
+	}
+	var strictServer *ksEndpoint
+	if req.nativeXray() {
+		// validateStartRequest already enforced [run, -c, path].
+		config, err := lockNativeXrayConfig(req.Args[2], req.ReadyPort)
+		if err != nil {
+			return ManagerStatus{}, err
+		}
+		defer config.Close()
+		if _, err = config.Seek(0, 0); err != nil {
+			return ManagerStatus{}, err
+		}
+		req.dualStack, strictServer, err = nativeScope(config, req.StrictPrivacy)
+		if err != nil {
+			return ManagerStatus{}, err
+		}
 	}
 
 	m.mu.Lock()
@@ -265,12 +321,43 @@ func (m *CoreManager) Start(req StartCoreRequest) (ManagerStatus, error) {
 		}
 	}()
 
+	// Driver commands must release mu for status/cancellation. The old
+	// install or rollback still owns the shared tunnel name and .conf file.
+	if m.awgTransition {
+		return ManagerStatus{}, errors.New("AmneziaWG transition in progress")
+	}
+	if req.CoreType == "amneziawg" || m.awgTunnel != "" {
+		m.awgTransition = true
+		defer func() {
+			if !locked {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+			}
+			m.awgTransition = false
+		}()
+	}
+
+	// Never replace a different session that appeared during preparation.
+	if req.RunToken != "" && (req.nativeXray() || !nativeSessionID.MatchString(req.RunToken)) {
+		return ManagerStatus{}, forbiddenf("invalid service run token")
+	}
+	if (req.nativeXray() || req.RunToken != "") && (m.statusLocked().Running || m.runToken != "") {
+		return ManagerStatus{}, errors.New("another session is already running")
+	}
+
+	if m.scope.StrictServer != nil {
+		return ManagerStatus{}, errors.New("stop the strict session before starting another core")
+	}
+	if req.RequireKillSwitch && (m.killSwitch == nil || !m.killSwitch.IsEnabled()) {
+		return ManagerStatus{}, errors.New("Windows Kill Switch is not armed")
+	}
 	// Detach any previous AmneziaWG tunnel and uninstall it OUTSIDE m.mu with a
 	// bounded timeout so a slow WireGuardNT driver never blocks /health or /status.
 	prevAwg := m.detachAwgLocked()
 	stoppedPrevProcs := m.stopProcessesLocked()
 	m.runID++
 	myRunID := m.runID
+	m.runToken = req.RunToken
 	m.activeRunID.Store(myRunID)
 	m.lastError = ""
 	// Clear stale buffered logs so a fresh session never inherits hours-old
@@ -292,6 +379,20 @@ func (m *CoreManager) Start(req StartCoreRequest) (ManagerStatus, error) {
 			return ManagerStatus{}, errors.New("start cancelled by concurrent stop/start")
 		}
 	}
+
+	// Scope exceptions to this run. On failed or superseded starts, revoke
+	// only this run's permissions, never a newer session's.
+	defer func() {
+		if !locked {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+		}
+		if m.runID == myRunID && len(m.procs) == 0 && m.awgTunnel == "" {
+			m.runToken = ""
+			m.clearScopeLocked()
+			m.resetNativeDNSLocked()
+		}
+	}()
 
 	// Mode A: AmneziaWG native tunnel service (`amneziawg.exe /installtunnelservice <safe_conf>`)
 	if req.CoreType == "amneziawg" && req.AwgConfigPath != "" {
@@ -319,15 +420,14 @@ func (m *CoreManager) Start(req StartCoreRequest) (ManagerStatus, error) {
 		}
 
 		// Run potentially slow WireGuardNT install/uninstall calls OUTSIDE m.mu with strict timeouts.
-		awgEndpoints := extractAwgEndpointsFromConf(safeConfPath)
+		m.scope = KillSwitchConfig{ServerEndpoints: extractAwgEndpointsFromConf(safeConfPath), BootstrapDns: m.bootstrapDNS}
+		if err := m.bindScopeLocked(""); err != nil {
+			_ = os.Remove(safeConfPath)
+			m.clearAwgState()
+			return ManagerStatus{}, err
+		}
 		m.mu.Unlock()
 		locked = false
-
-		// If WFP Kill Switch is already active, pre-permit the AmneziaWG server endpoint
-		// BEFORE WireGuardNT sends its initial kernel UDP handshake (System PID 4).
-		if m.killSwitch != nil && m.killSwitch.IsEnabled() && len(awgEndpoints) > 0 {
-			m.killSwitch.RefreshRuntime(tunnelName, awgEndpoints, func(msg string) { m.AddLog("KILLSWITCH", msg) })
-		}
 
 		_, _ = m.runAwgCommand(awgUninstallTimeout, req.BinaryPath, "/uninstalltunnelservice", tunnelName)
 		time.Sleep(350 * time.Millisecond)
@@ -362,14 +462,11 @@ func (m *CoreManager) Start(req StartCoreRequest) (ManagerStatus, error) {
 		m.awgTunnel = tunnelName
 		m.awgSafeConf = safeConfPath
 		m.AddLog("SERVICE", fmt.Sprintf("AmneziaWG туннель '%s' запущен (%s)", tunnelName, safeConfPath))
-		m.mu.Unlock()
-		locked = false
-
-		// Refresh WFP Kill Switch with the newly created WireGuardNT adapter NET_LUID.
-		if m.killSwitch != nil && m.killSwitch.IsEnabled() {
-			m.killSwitch.RefreshRuntime(tunnelName, awgEndpoints, func(msg string) { m.AddLog("KILLSWITCH", msg) })
+		if err := m.bindScopeLocked(tunnelName); err != nil {
+			m.stopLocked()
+			return ManagerStatus{}, err
 		}
-		return m.Status(), nil
+		return m.statusLocked(), nil
 	}
 
 	// Mode B: Single core or Chained Xray + sing-box TUN pre-core inside one Job Object.
@@ -380,6 +477,14 @@ func (m *CoreManager) Start(req StartCoreRequest) (ManagerStatus, error) {
 	tunName := req.TunInterface
 	if tunName == "" && (req.PreCoreBinary != "" || req.CoreType == "sing-box" || req.CoreType == "mihomo") {
 		tunName = defaultTunInterfaceName
+	}
+
+	m.scope = KillSwitchConfig{CorePaths: []string{req.BinaryPath}, StrictServer: strictServer}
+	if req.PreCoreBinary != "" {
+		m.scope.CorePaths = append(m.scope.CorePaths, req.PreCoreBinary)
+	}
+	if err := m.bindScopeLocked(""); err != nil {
+		return ManagerStatus{}, err
 	}
 
 	// Mode B1: Chained Xray + sing-box TUN pre-core.
@@ -430,28 +535,47 @@ func (m *CoreManager) Start(req StartCoreRequest) (ManagerStatus, error) {
 		}
 		m.procs = append(m.procs, pre)
 		m.activeTunName = tunName
-		m.mu.Unlock()
-		locked = false
-		if m.killSwitch != nil && m.killSwitch.IsEnabled() {
-			m.killSwitch.RefreshRuntime(tunName, nil, func(msg string) { m.AddLog("KILLSWITCH", msg) })
+		if err := m.bindScopeLocked(tunName); err != nil {
+			m.stopLocked()
+			return ManagerStatus{}, err
 		}
-		return m.Status(), nil
+		return m.statusLocked(), nil
 	}
 
-	// Mode B2: Direct TUN core (sing-box / mihomo) or single core.
+	// Mode B2: Direct TUN core (sing-box / Mihomo / native Xray).
 	if tunName != "" {
 		m.ensureTunReadyForStart(tunName, stoppedPrev)
-		st, err := m.startDirectTunCoreLocked(myRunID, req, tunName)
+		if req.nativeXray() {
+			adapters, err := readTunAdapters()
+			if err != nil {
+				return ManagerStatus{}, err
+			}
+			if err := checkXrayVacant(adapters, checkXrayUplink); err != nil {
+				return ManagerStatus{}, err
+			}
+			m.flushNativeDNS = flushWindowsDns
+			if !m.flushNativeDNS() {
+				m.flushNativeDNS = nil
+				return ManagerStatus{}, errors.New("Xray Native TUN: failed to clear Windows DNS cache")
+			}
+			if req.dualStack {
+				if err := checkDualVacant(); err != nil {
+					return ManagerStatus{}, err
+				}
+			}
+		}
+		_, err := m.startDirectTunCoreLocked(myRunID, req, tunName)
 		if err != nil {
 			return ManagerStatus{}, err
 		}
-		m.mu.Unlock()
-		locked = false
-		if m.killSwitch != nil && m.killSwitch.IsEnabled() {
-			m.killSwitch.RefreshRuntime(tunName, nil, func(msg string) { m.AddLog("KILLSWITCH", msg) })
-			return m.Status(), nil
+		if err := m.bindScopeLocked(tunName); err != nil {
+			m.stopLocked()
+			return ManagerStatus{}, err
 		}
-		return st, nil
+		if req.nativeXray() {
+			go m.watchNative(myRunID, m.procs[0].done, req.dualStack, req.RequireKillSwitch)
+		}
+		return m.statusLocked(), nil
 	}
 
 	job, err := NewJobObject()
@@ -485,10 +609,18 @@ func (m *CoreManager) startDirectTunCoreLocked(
 ) (ManagerStatus, error) {
 	retryDelays := m.effectiveRetryDelays()
 	maxAttempts := 1 + len(retryDelays)
+	if req.nativeXray() {
+		// Never retry into a colliding adapter: Xray can reuse an existing
+		// adapter with the same name. The user must resolve that conflict.
+		maxAttempts = 1
+	}
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		job, err := NewJobObject()
 		if err != nil {
+			if req.nativeXray() {
+				return ManagerStatus{}, fmt.Errorf("Xray Native TUN Job Object: %w", err)
+			}
 			m.AddLog("SERVICE", "Предупреждение: не удалось создать Job Object: "+err.Error())
 		}
 
@@ -500,16 +632,31 @@ func (m *CoreManager) startDirectTunCoreLocked(
 			return ManagerStatus{}, err
 		}
 
-		readyErr := m.waitForProcessReady(primary, req.ReadyPort, 4*time.Second, m.effectiveStableWindow())
+		var readyErr error
+		if req.nativeXray() && !primary.jobAssigned {
+			readyErr = errors.New("Xray Native TUN could not join the Job Object")
+		} else {
+			readyErr = m.waitForProcessReady(primary, req.ReadyPort, 4*time.Second, m.effectiveStableWindow())
+		}
+		if readyErr == nil && req.nativeXray() {
+			readyErr = waitForXrayRoutes(primary, func() error { return verifyNativeRouteFamily(req.dualStack) }, 3*time.Second)
+		}
 		if readyErr == nil {
 			m.job = job
 			m.procs = []*managedProc{primary}
 			m.activeCore = req.CoreType
 			m.activeTunName = tunName
+			m.nativeSession = req.NativeSession
 			return m.statusLocked(), nil
 		}
 
 		// Cleanly kill & wait for failed attempt before inspecting stderr or retrying.
+		if req.nativeXray() {
+			m.job, m.procs = job, []*managedProc{primary}
+			m.activeCore, m.activeTunName = req.CoreType, tunName
+			m.stopProcessesLocked()
+			return ManagerStatus{}, fmt.Errorf("Xray Native TUN: %w", readyErr)
+		}
 		if job != nil {
 			job.TerminateAndClose()
 		}
@@ -647,19 +794,23 @@ func (m *CoreManager) spawnCoreProcess(
 		return nil, fmt.Errorf("start %s: %w", label, err)
 	}
 
+	assigned := false
 	if job != nil {
 		if err := job.AssignPID(cmd.Process.Pid); err != nil {
 			m.AddLog("SERVICE", fmt.Sprintf("JobObject assign warning (%d): %v", cmd.Process.Pid, err))
+		} else {
+			assigned = true
 		}
 	}
 
 	tag := strings.ToUpper(label)
 	mp := &managedProc{
-		cmd:       cmd,
-		tag:       tag,
-		pid:       cmd.Process.Pid,
-		done:      make(chan struct{}),
-		pipesDone: make(chan struct{}),
+		jobAssigned: assigned,
+		cmd:         cmd,
+		tag:         tag,
+		pid:         cmd.Process.Pid,
+		done:        make(chan struct{}),
+		pipesDone:   make(chan struct{}),
 	}
 	m.AddLog("SERVICE", fmt.Sprintf("Запущен %s PID=%d", tag, mp.pid))
 
@@ -705,16 +856,20 @@ func (m *CoreManager) spawnCoreProcess(
 					_ = other.cmd.Process.Kill()
 				}
 			}
+			m.clearScopeLocked()
+			m.resetNativeDNSLocked()
 			m.procs = nil
 			m.activeCore = ""
 			m.activeTunName = ""
+			m.nativeSession = ""
+			m.runToken = ""
 			m.lastStopTime = time.Now()
 			m.lastStoppedHadTun = hadTun
 		}
 		m.mu.Unlock()
 
 		if unexpected {
-			m.AddLog("SERVICE", crashMsg)
+			m.addLogForRun(runID, "SERVICE", crashMsg)
 		}
 	}(mp, myRunID)
 
@@ -733,8 +888,7 @@ func (m *CoreManager) containsProcLocked(target *managedProc) bool {
 // AwgTransfer queries live cumulative rx/tx byte counters from `awg.exe show <tunnel> transfer`.
 func (m *CoreManager) AwgTransfer() AwgTransferStats {
 	m.mu.Lock()
-	tunnel := m.awgTunnel
-	awgBin := m.awgBinary
+	run, tunnel, awgBin := m.runID, m.awgTunnel, m.awgBinary
 	m.mu.Unlock()
 
 	if tunnel == "" || awgBin == "" {
@@ -743,38 +897,48 @@ func (m *CoreManager) AwgTransfer() AwgTransferStats {
 
 	awgCli := filepath.Join(filepath.Dir(awgBin), "awg.exe")
 	if _, err := os.Stat(awgCli); err != nil {
-		return AwgTransferStats{Active: true}
+		return AwgTransferStats{Active: true, Unavailable: true}
 	}
 
 	out, err := m.runAwgCommand(awgTransferTimeout, awgCli, "show", tunnel, "transfer")
 	if err != nil {
-		return AwgTransferStats{Active: true}
+		return AwgTransferStats{Active: true, Unavailable: true}
 	}
 
+	m.mu.Lock()
+	current := run == m.runID && tunnel == m.awgTunnel
+	m.mu.Unlock()
+	if !current {
+		return AwgTransferStats{}
+	}
 	var rxTotal, txTotal int64
+	var peers int
 	scanner := bufio.NewScanner(strings.NewReader(string(out)))
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
-		// Format: <peer-public-key>\t<rx-bytes>\t<tx-bytes>
-		if len(fields) >= 3 {
-			if rx, err := strconv.ParseInt(fields[1], 10, 64); err == nil {
-				rxTotal += rx
-			}
-			if tx, err := strconv.ParseInt(fields[2], 10, 64); err == nil {
-				txTotal += tx
-			}
+		if len(fields) == 0 {
+			continue
 		}
+		if len(fields) != 3 {
+			return AwgTransferStats{Active: true, Unavailable: true}
+		}
+		rx, rxErr := strconv.ParseInt(fields[1], 10, 64)
+		tx, txErr := strconv.ParseInt(fields[2], 10, 64)
+		if rxErr != nil || txErr != nil || rx < 0 || tx < 0 {
+			return AwgTransferStats{Active: true, Unavailable: true}
+		}
+		peers++
+		rxTotal += rx
+		txTotal += tx
 	}
-
+	if scanner.Err() != nil || peers == 0 {
+		return AwgTransferStats{Active: true, Unavailable: true}
+	}
 	return AwgTransferStats{
 		Active:  true,
 		RxBytes: rxTotal,
 		TxBytes: txTotal,
 	}
-}
-
-func (m *CoreManager) pipeStream(runID uint64, source string, r io.Reader) {
-	m.pipeStreamToProc(runID, source, r, nil)
 }
 
 func (m *CoreManager) pipeStreamToProc(runID uint64, source string, r io.Reader, mp *managedProc) {
@@ -793,9 +957,20 @@ func (m *CoreManager) pipeStreamToProc(runID uint64, source string, r io.Reader,
 	}
 }
 
-func (m *CoreManager) Stop() {
+func (m *CoreManager) Stop() { m.stopRun("") }
+
+// Compare and detach under one lock, including the AWG service case. Empty
+// tokens are reserved for legacy clients and the service's own shutdown.
+func (m *CoreManager) stopRun(token string) {
 	m.mu.Lock()
+	if token != "" && m.runToken != token {
+		m.mu.Unlock()
+		return
+	}
 	prevAwg := m.detachAwgLocked()
+	if prevAwg.TunnelName != "" {
+		m.awgTransition = true
+	}
 	m.stopProcessesLocked()
 	m.mu.Unlock()
 
@@ -805,6 +980,7 @@ func (m *CoreManager) Stop() {
 		m.mu.Lock()
 		m.lastStopTime = time.Now()
 		m.lastStoppedHadTun = true
+		m.awgTransition = false
 		m.mu.Unlock()
 	}
 }
@@ -851,8 +1027,11 @@ func (m *CoreManager) stopProcessesLocked() bool {
 		tunName = defaultTunInterfaceName
 	}
 
+	m.clearScopeLocked()
 	procsToWait := m.procs
 	m.procs = nil
+	m.nativeSession = ""
+	m.runToken = ""
 	if m.activeCore != "amneziawg" {
 		m.activeCore = ""
 		m.activeTunName = ""
@@ -902,6 +1081,7 @@ func (m *CoreManager) stopProcessesLocked() bool {
 		}
 	}
 
+	m.resetNativeDNSLocked()
 	// If a TUN process was stopped, wait until Windows removes the WinTUN adapter
 	// and settles the IP Helper unicast IPv4 table.
 	if hadTun {
@@ -992,10 +1172,10 @@ func (m *CoreManager) uninstallAwgTunnel(st awgTunnelState) {
 	if st.TunnelName != "" && st.BinaryPath != "" {
 		if _, err := m.runAwgCommand(awgUninstallTimeout, st.BinaryPath, "/uninstalltunnelservice", st.TunnelName); err != nil {
 			// Fallback: remove Windows tunnel service directly via SCM if binary timed out/failed.
-			removeOrphanAwgWindowsService(st.TunnelName)
+			m.removeAwgServiceFn(st.TunnelName)
 		}
 	} else if st.TunnelName != "" {
-		removeOrphanAwgWindowsService(st.TunnelName)
+		m.removeAwgServiceFn(st.TunnelName)
 	}
 	if st.SafeConfPath != "" {
 		_ = os.Remove(st.SafeConfPath)
@@ -1264,16 +1444,21 @@ func (m *CoreManager) statusLocked() ManagerStatus {
 		ksFilters = ksSt.FilterCount
 	}
 	return ManagerStatus{
-		Running:           len(pids) > 0 || m.awgTunnel != "",
-		CoreType:          m.activeCore,
-		PIDs:              pids,
-		AwgTunnel:         m.awgTunnel,
-		KillSwitch:        ksEnabled,
-		KillSwitchBackend: ksBackend,
-		KillSwitchFilters: ksFilters,
-		Elevated:          isProcessElevated(),
-		Version:           ServiceVersion,
-		LastError:         m.lastError,
+		StrictPrivacy:      m.scope.StrictServer != nil,
+		ProtectionVerified: ksEnabled && m.protectionVerified,
+		NativeXrayTun:      m.activeCore == "xray" && m.activeTunName == nativeXrayName && len(m.procs) == 1 && len(pids) == 1,
+		NativeSession:      m.nativeSession,
+		RunToken:           m.runToken,
+		Running:            len(pids) > 0 || m.awgTunnel != "",
+		CoreType:           m.activeCore,
+		PIDs:               pids,
+		AwgTunnel:          m.awgTunnel,
+		KillSwitch:         ksEnabled,
+		KillSwitchBackend:  ksBackend,
+		KillSwitchFilters:  ksFilters,
+		Elevated:           isProcessElevated(),
+		Version:            ServiceVersion,
+		LastError:          m.lastError,
 	}
 }
 

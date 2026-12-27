@@ -49,17 +49,22 @@ class WindowsSetupPlan {
     required this.tun,
     this.resolution,
     this.registered = false,
+    this.nativeXray = false,
+    this.xrayBlocked = false,
   });
 
   final Set<SetupPart> installed;
   final bool tun;
   final bool registered;
+  final bool nativeXray;
+  final bool xrayBlocked;
   final CoreResolution? resolution;
 
   Set<SetupPart> dependencies(SetupPart engine) => {
     engine,
     if (tun || engine == SetupPart.amnezia) SetupPart.service,
-    if (tun && engine == SetupPart.xray) SetupPart.singBox,
+    if (tun && engine == SetupPart.xray && !nativeXray && !xrayBlocked)
+      SetupPart.singBox,
   };
 
   Set<SetupPart> get requiredParts {
@@ -68,6 +73,12 @@ class WindowsSetupPlan {
       return {if (tun) SetupPart.service};
     }
     final primary = dependencies(SetupPart.forEngine(selected.primaryCore));
+    if (selected.primaryCore == VpnCoreType.xray) {
+      // Changing settings is the only remedy for an incompatible native
+      // request. Do not send the user into a download loop.
+      if (xrayBlocked) return {};
+      if (nativeXray) return primary;
+    }
     final fallback = selected.fallbackCore;
     if (fallback != null && !installed.containsAll(primary)) {
       final alternative = dependencies(SetupPart.forEngine(fallback));
@@ -89,8 +100,11 @@ class WindowsSetupPlan {
     for (final part in choices) ...dependencies(part),
   };
 
+  // An unsupported setting needs an explanation, not a component download.
+  bool get needsSetup => !xrayBlocked && !ready;
+
   bool get ready =>
-      installed.containsAll(requiredParts) &&
+      !xrayBlocked && installed.containsAll(requiredParts) &&
       installed.any(
         (p) => p.engine != null && installed.containsAll(dependencies(p)),
       );

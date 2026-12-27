@@ -212,6 +212,56 @@ class _RoutingScreenState extends ConsumerState<RoutingScreen> {
     );
   }
 
+  Future<void> _changeMode(RoutingMode mode) async {
+    final state = ref.read(trosProvider);
+    final settings = state.settings;
+    if (mode == settings.routingMode) return;
+    final str = TrosStrings.of(context);
+    if ((mode == RoutingMode.strict || settings.strictPrivacy) &&
+        (state.runtime.phase.isActive || state.runtime.phase.isBusy)) {
+      _flash(str.isEn ? 'Disconnect first to change strict privacy.'
+          : 'Отключите туннель, чтобы изменить строгую приватность.');
+      return;
+    }
+    if (mode == RoutingMode.strict) {
+      final confirm = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(str.routingModeLabel(mode)),
+          content: SizedBox(width: 410, child: Text(str.isEn
+              ? 'Use one VLESS + REALITY TCP server with an IPv4 address and native Xray TUN. Remote DNS will replace FakeDNS. Direct routes and LAN access will be suspended.\n\nKill Switch blocks the internet immediately, even when disconnected. It stays on after closing tros and after leaving this mode until you disable it. Windows removes the filters if the service exits.\n\nSites can still use account data and browser location permissions.'
+              : 'Нужен один сервер VLESS + REALITY по TCP с IPv4 и прямой Xray TUN. Вместо FakeDNS включится удалённый DNS. Прямые исключения и доступ к LAN приостановятся.\n\nKill Switch сразу закроет доступ в интернет вне туннеля. Он останется включённым после закрытия tros. Для восстановления обычной сети выйдите из режима и отдельно выключите Kill Switch. При остановке службы Windows снимет фильтры.\n\nСайты всё ещё могут узнать местоположение по аккаунту или разрешениям браузера.')),
+          actions: [
+            MonoButton(label: str.cancel, onPressed: () => Navigator.pop(ctx, false)),
+            MonoButton(label: str.isEn ? 'Enable' : 'Включить',
+                onPressed: () => Navigator.pop(ctx, true)),
+          ],
+        ),
+      );
+      if (!mounted || confirm != true) return;
+    }
+    final next = ref.read(trosProvider).settings.copyWith(
+      routingMode: mode,
+      connectionMode: mode == RoutingMode.global ? ConnectionMode.tun : null,
+    ).withRequiredProtection;
+    final candidate = ref.read(trosProvider).copyWith(settings: next);
+    final reason = candidate.selectedXrayPlan?.reason;
+    if (mode == RoutingMode.strict && (reason != null || candidate.selectedProfile == null ||
+        !candidate.setupPlan.ready)) {
+      _flash(reason ?? (str.isEn ? 'Select a compatible profile and install Xray, Wintun and the Windows service first.'
+          : 'Сначала выберите совместимый профиль и установите Xray, Wintun и службу Windows.'));
+      return;
+    }
+    await ref.read(trosProvider.notifier).updateSettings(next);
+    if (!mounted) return;
+    if (ref.read(trosProvider).settings.routingMode != mode) {
+      _flash(str.isEn ? 'Could not confirm Kill Switch. Check the Windows service.'
+          : 'Не удалось подтвердить Kill Switch. Проверьте службу Windows.');
+    } else {
+      setState(() => _statusBanner = null);
+    }
+  }
+
   Future<void> _showRuleEditorDialog({RoutingRule? existing}) async {
     final str = TrosStrings.of(context);
     final nameCtrl = TextEditingController(text: existing?.name ?? '');
@@ -343,7 +393,7 @@ class _RoutingScreenState extends ConsumerState<RoutingScreen> {
                             final normList = rawList
                                 .map((e) {
                                   if (matchType == RuleMatchType.processName) {
-                                    return RoutingRule.normalizeProcessName(e);
+                                    return RoutingRule.processBasename(e);
                                   }
                                   if (matchType == RuleMatchType.domainSuffix) {
                                     return RoutingRule.normalizeSiteEntry(e);
@@ -425,6 +475,25 @@ class _RoutingScreenState extends ConsumerState<RoutingScreen> {
             const SizedBox(height: 16),
           ],
 
+          _RoutingDropdownRow<RoutingMode>(
+            title: str.routingModeTitle,
+            onInfo: () => _showInfoDialog(str.routingModeTitle,
+                str.routingModeDesc(settings.routingMode)),
+            value: settings.routingMode,
+            values: [
+              RoutingMode.rule, RoutingMode.global, RoutingMode.strict,
+              if (settings.routingMode == RoutingMode.direct) RoutingMode.direct,
+            ],
+            labelBuilder: str.routingModeLabel,
+            onChanged: _changeMode,
+          ),
+          Divider(color: p.border, height: 1),
+          if (settings.routingMode == RoutingMode.global && !settings.killSwitch)
+            Padding(padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              child: Text(str.isEn
+                  ? 'Direct exceptions are paused. LAN and blocking rules still apply.'
+                  : 'Прямые исключения приостановлены. Правила LAN и блокировки остаются в силе.',
+                style: TextStyle(fontSize: 12, color: p.fgMuted))),
           if (settings.killSwitch) ...[
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
@@ -441,7 +510,7 @@ class _RoutingScreenState extends ConsumerState<RoutingScreen> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      str.routingKsOverrideBanner,
+                      settings.strictPrivacy ? str.routingModeDesc(RoutingMode.strict) : str.routingKsOverrideBanner,
                       style: TextStyle(fontSize: 12, color: p.fgMuted),
                     ),
                   ),

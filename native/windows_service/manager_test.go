@@ -23,8 +23,10 @@ import (
 	"golang.org/x/sys/windows/svc"
 )
 
-func TestCoreManagerClearLogsPreservesMonotonicSeq(t *testing.T) {
+func TestCoreManagerLogsPreserveCursorAndRejectStaleProducers(t *testing.T) {
 	m := NewCoreManager(&KillSwitch{})
+	m.runID = 1
+	m.activeRunID.Store(m.runID)
 	m.AddLog("SING-BOX", "old session line 1")
 	m.AddLog("SING-BOX", "old session line 2")
 
@@ -42,7 +44,9 @@ func TestCoreManagerClearLogsPreservesMonotonicSeq(t *testing.T) {
 
 	// New session logs must keep strictly higher Seq so running UI clients
 	// polling with since=lastOldSeq still receive every new entry.
-	m.AddLog("XRAY", "new session line 1")
+	m.pipeStreamToProc(1, "SING-BOX", strings.NewReader("stale line A\nstale line B\n"), nil)
+	m.addLogForRun(1, "SING-BOX", "late crash from previous run")
+	m.pipeStreamToProc(2, "XRAY", strings.NewReader("new session line 1\n"), nil)
 	afterFromZero := m.LogsSince(0)
 	if len(afterFromZero) != 1 {
 		t.Fatalf("expected 1 log for fresh client (since=0), got %d", len(afterFromZero))
@@ -51,27 +55,13 @@ func TestCoreManagerClearLogsPreservesMonotonicSeq(t *testing.T) {
 		t.Fatalf("unexpected log after clear: %+v (lastOldSeq=%d)", afterFromZero[0], lastOldSeq)
 	}
 
-	afterFromCursor := m.LogsSince(lastOldSeq)
+	m.runToken = testNativeSession
+	afterFromCursor, st := m.poll(lastOldSeq)
+	if st.RunToken != testNativeSession {
+		t.Fatal("log cursor lost the current run")
+	}
 	if len(afterFromCursor) != 1 || afterFromCursor[0].Message != "new session line 1" {
 		t.Fatalf("running client polling since=%d missed new entry: %+v", lastOldSeq, afterFromCursor)
-	}
-}
-
-func TestCoreManagerPipeStreamDropsStaleRunID(t *testing.T) {
-	m := NewCoreManager(&KillSwitch{})
-	m.activeRunID.Store(2)
-
-	// Stale pipeStream from runID=1 must not pollute runID=2's buffer.
-	m.pipeStream(1, "SING-BOX", strings.NewReader("stale line A\nstale line B\n"))
-	if got := m.LogsSince(0); len(got) != 0 {
-		t.Fatalf("stale runID output leaked into log buffer: %+v", got)
-	}
-
-	// Active runID=2 pipeStream records cleanly.
-	m.pipeStream(2, "XRAY", strings.NewReader("fresh xray line\n"))
-	got := m.LogsSince(0)
-	if len(got) != 1 || got[0].Source != "XRAY" || got[0].Message != "fresh xray line" {
-		t.Fatalf("expected fresh runID line, got %+v", got)
 	}
 }
 
@@ -603,7 +593,7 @@ func TestInstallerSecurityGuards(t *testing.T) {
 	}
 }
 
-func TestRecoverStaleAwgTunnelCleansStateAndConf(t *testing.T) {
+func TestAwgTransferAndStaleTunnelCleanup(t *testing.T) {
 	tmp := t.TempDir()
 	stateFile := filepath.Join(tmp, "awg_tunnel.state")
 	confFile := filepath.Join(tmp, "tros_awg.conf")
@@ -622,6 +612,8 @@ func TestRecoverStaleAwgTunnelCleansStateAndConf(t *testing.T) {
 
 	m := NewCoreManager(&KillSwitch{})
 	m.awgStateFilePath = stateFile
+	var removed []string
+	m.removeAwgServiceFn = func(tunnel string) { removed = append(removed, tunnel) }
 	invokedUntrusted := false
 	m.awgCmdRunnerFn = func(ctx context.Context, binary string, args ...string) ([]byte, error) {
 		invokedUntrusted = true
@@ -631,6 +623,9 @@ func TestRecoverStaleAwgTunnelCleansStateAndConf(t *testing.T) {
 	var logged string
 	m.RecoverStaleAwgTunnel(func(msg string) { logged = msg })
 
+	if len(removed) != 1 || removed[0] != st.TunnelName {
+		t.Fatalf("unexpected recovery request: %v", removed)
+	}
 	if invokedUntrusted {
 		t.Fatalf("RecoverStaleAwgTunnel must not execute an untrusted binary path")
 	}
@@ -642,6 +637,44 @@ func TestRecoverStaleAwgTunnelCleansStateAndConf(t *testing.T) {
 	}
 	if _, err := os.Stat(confFile); !os.IsNotExist(err) {
 		t.Fatalf("expected stale conf file to be deleted")
+	}
+
+	// All traffic readings are synthetic. A failed query must not look like
+	// a fresh session with zero counters and double-count the next sample.
+	m.awgTunnel, m.awgBinary = st.TunnelName, filepath.Join(tmp, "amneziawg.exe")
+	if err := os.WriteFile(filepath.Join(tmp, "awg.exe"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		reply     string
+		switchRun bool
+		want      AwgTransferStats
+	}{
+		{"peer\t2\t4\nother\t3\t5\n", false, AwgTransferStats{Active: true, RxBytes: 5, TxBytes: 9}},
+		{"peer\t2\t4\nother\t3\t?\n", false, AwgTransferStats{Active: true, Unavailable: true}},
+		{"", false, AwgTransferStats{Active: true, Unavailable: true}},
+		{"peer\t2\t4\n", true, AwgTransferStats{}},
+	} {
+		m.awgCmdRunnerFn = func(context.Context, string, ...string) ([]byte, error) {
+			if tc.switchRun {
+				m.runID++
+			}
+			return []byte(tc.reply), nil
+		}
+		if got := m.AwgTransfer(); got != tc.want {
+			t.Fatalf("unexpected transfer sample: got %+v, want %+v", got, tc.want)
+		}
+	}
+	m.tunExistsFn = func(string) bool { return false }
+	m.awgCmdRunnerFn = func(context.Context, string, ...string) ([]byte, error) {
+		if !m.awgTransition || m.Status().Running {
+			t.Fatal("uninstall not isolated")
+		}
+		return nil, nil
+	}
+	m.Stop()
+	if m.awgTransition {
+		t.Fatal("transition not released after AWG stop")
 	}
 }
 

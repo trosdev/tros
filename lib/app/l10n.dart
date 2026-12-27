@@ -113,7 +113,8 @@ class TrosStrings {
 
   String routingModeLabel(RoutingMode mode) => switch (mode) {
     RoutingMode.rule => isEn ? 'Rules' : 'По правилам',
-    RoutingMode.global => isEn ? 'Global' : 'Весь трафик',
+    RoutingMode.global => isEn ? 'All traffic' : 'Весь трафик',
+    RoutingMode.strict => isEn ? 'Strict privacy' : 'Строгая приватность',
     RoutingMode.direct => isEn ? 'Direct' : 'Напрямую',
   };
 
@@ -126,6 +127,9 @@ class TrosStrings {
       isEn
           ? 'Route all internet traffic through the tunnel'
           : 'Весь интернет-трафик идёт через туннель',
+    RoutingMode.strict => isEn
+        ? 'Native Xray TUN and Kill Switch required. No direct or LAN exceptions. Windows removes the filters if the service exits.'
+        : 'Нужны прямой Xray TUN и Kill Switch. Прямые исключения и LAN отключены. При остановке службы Windows снимет фильтры.',
     RoutingMode.direct =>
       isEn
           ? 'Connect directly for network diagnostics'
@@ -249,6 +253,10 @@ class TrosStrings {
       ? 'Before the main server'
       : 'Перед основным сервером';
   String get quickDisabledValue => isEn ? 'Off' : 'Выключено';
+  String get allTrafficNeedsTun => isEn
+      ? 'All traffic requires TUN. Switch to Rules to use a proxy.'
+      : 'Для режима «Весь трафик» нужен TUN. Чтобы включить прокси, выберите «По правилам».';
+
   String get quickKillSwitchLocksVpn => isEn
       ? 'Kill Switch requires TUN. Turn off Kill Switch to change modes.'
       : 'Kill Switch требует режима TUN. Чтобы сменить режим, отключите Kill Switch.';
@@ -1457,9 +1465,13 @@ class TrosStrings {
       ? 'Core log level will update on next reconnect.'
       : 'Уровень логов ядра применится при следующем подключении.';
   String get noEventsYet => isEn ? 'No events yet.' : 'Событий пока нет.';
+  String get nativeTunKillSwitchHint => isEn
+      ? 'Leave Strict privacy in Routing before changing Kill Switch.'
+      : 'Сначала отключите строгую приватность в разделе «Маршрутизация».';
+
   String get xrayProxyStatsHint => isEn
-      ? 'Xray in system proxy mode reports aggregate counters; live socket list is available in sing-box, Mihomo, and Xray TUN.'
-      : 'Xray в режиме системного прокси отдаёт общую статистику; список сокетов доступен в sing-box, Mihomo и Xray TUN.';
+      ? 'Xray reports traffic counters only. To view or close connections, choose Compatible Xray TUN before connecting.'
+      : 'Xray передаёт только счётчики трафика. Чтобы видеть и закрывать соединения, перед подключением выберите совместимый режим Xray TUN.';
   String get clashLiveConnsHint => isEn
       ? 'Live list of active connections via Clash API.'
       : 'Живой список активных подключений через Clash API.';
@@ -1472,7 +1484,7 @@ class TrosStrings {
   // Flutter supplies the pubspec version without the build number.
   static const String appVersion = String.fromEnvironment(
     'TROS_UPDATE_VERSION',
-    defaultValue: appBuildName ?? '0.2.2-beta',
+    defaultValue: appBuildName ?? '0.3.0-beta',
   );
   String get versionLabel =>
       appVersion.replaceFirst('-beta', isEn ? ' beta' : ' бета');

@@ -10,11 +10,11 @@ import '../../../app/providers.dart';
 import '../../../app/windows_setup.dart';
 import '../../../data/services/device_identity_service.dart';
 import '../../../data/services/dns_probe_service.dart';
-import '../../../data/services/leak_check_service.dart';
 import '../../../domain/models/app_settings.dart';
 import '../../../domain/models/auto_select_config.dart';
 import '../../../domain/models/chain_config.dart';
 import '../../../domain/models/connection_state.dart';
+import '../../../domain/models/routing_rule.dart';
 import '../../../domain/models/dns_config.dart';
 import '../../../domain/models/inbounds_config.dart';
 import '../../../domain/models/server_profile.dart';
@@ -129,7 +129,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       selectedProfile,
       warpAccount,
       isRegisteringWarp,
-      firewallCheck,
+
       isCheckingFirewall,
     ) = ref.watch(
       trosProvider.select(
@@ -146,7 +146,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           st.selectedProfile,
           st.warpAccount,
           st.isRegisteringWarp,
-          st.firewallCheck,
           st.isCheckingFirewall,
         ),
       ),
@@ -414,7 +413,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     s: s,
                     str: str,
                     serviceStatus: serviceStatus,
-                    firewallCheck: firewallCheck,
                     isCheckingFirewall: isCheckingFirewall,
                     isManagingService: isManagingService,
                     ctrl: ctrl,
@@ -2373,11 +2371,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             selected: effectiveMode,
             labelBuilder: str.inbServiceModeShort,
             onSelected: (m) {
-              if (s.killSwitch && m != ConnectionMode.tun) {
+              if ((s.killSwitch || s.routingMode == RoutingMode.global) &&
+                  m != ConnectionMode.tun) {
                 if (context.mounted) {
                   ScaffoldMessenger.of(context).showSnackBar(
                     SnackBar(
-                      content: Text(str.quickKillSwitchLocksVpn),
+                      content: Text(s.killSwitch ? str.quickKillSwitchLocksVpn : str.allTrafficNeedsTun),
                       behavior: SnackBarBehavior.floating,
                       duration: const Duration(seconds: 3),
                     ),
@@ -2718,17 +2717,15 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     required AppSettings s,
     required TrosStrings str,
     required TrosServiceStatus serviceStatus,
-    required FirewallCheckSnapshot? firewallCheck,
     required bool isCheckingFirewall,
     required bool isManagingService,
     required TrosController ctrl,
   }) {
     final p = context.mono;
-    final fwActive =
-        firewallCheck?.isBlockingActive ??
-        (serviceStatus.reachable && serviceStatus.killSwitch);
-    final serviceReady =
-        firewallCheck?.serviceReachable ?? serviceStatus.reachable;
+    void locked() => ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(str.nativeTunKillSwitchHint)));
+    final fwActive = serviceStatus.hasWfpFilters;
+    final serviceReady = serviceStatus.reachable;
 
     final String fwStatusText;
     final Color fwStatusColor;
@@ -2755,7 +2752,15 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             subtitle: s.killSwitch
                 ? str.ksHeroSubtitleActive
                 : str.ksHeroSubtitle,
-            onToggle: (v) => ctrl.updateSettings(s.copyWith(killSwitch: v)),
+            onToggle: (v) {
+              if (!v && s.strictPrivacy) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text(str.nativeTunKillSwitchHint)),
+                );
+                return;
+              }
+              ctrl.updateSettings(s.copyWith(killSwitch: v));
+            },
           ),
 
           const SizedBox(height: 20),
@@ -2826,10 +2831,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             subtitle: str.ksFirewallBlockSub,
             trailing: MonoSwitch(
               value: s.killSwitchFirewallBlock,
-              onChanged: (v) =>
+              onChanged: s.strictPrivacy ? null : (v) =>
                   ctrl.updateSettings(s.copyWith(killSwitchFirewallBlock: v)),
             ),
-            onTap: () => ctrl.updateSettings(
+            onTap: s.strictPrivacy ? locked : () => ctrl.updateSettings(
               s.copyWith(killSwitchFirewallBlock: !s.killSwitchFirewallBlock),
             ),
           ),
@@ -2882,10 +2887,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             subtitle: str.ksAllowLanSub,
             trailing: MonoSwitch(
               value: s.killSwitchAllowLan,
-              onChanged: (v) =>
+              onChanged: s.strictPrivacy ? null : (v) =>
                   ctrl.updateSettings(s.copyWith(killSwitchAllowLan: v)),
             ),
-            onTap: () => ctrl.updateSettings(
+            onTap: s.strictPrivacy ? locked : () => ctrl.updateSettings(
               s.copyWith(killSwitchAllowLan: !s.killSwitchAllowLan),
             ),
           ),
@@ -2897,10 +2902,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             subtitle: str.ksHoldToStopSub,
             trailing: MonoSwitch(
               value: s.killSwitchHoldToStop,
-              onChanged: (v) =>
+              onChanged: s.strictPrivacy ? null : (v) =>
                   ctrl.updateSettings(s.copyWith(killSwitchHoldToStop: v)),
             ),
-            onTap: () => ctrl.updateSettings(
+            onTap: s.strictPrivacy ? locked : () => ctrl.updateSettings(
               s.copyWith(killSwitchHoldToStop: !s.killSwitchHoldToStop),
             ),
           ),
@@ -3247,15 +3252,20 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         _SettingRow(
           icon: Icons.private_connectivity_rounded,
           title: str.dnsEnableFakeTitle,
-          subtitle: fakeActiveInSystemProxy ? str.dnsFakeSystemProxyHint : null,
+          subtitle: s.strictPrivacy
+              ? (str.isEn ? 'Strict privacy uses remote DNS.' : 'В строгом режиме используется удалённый DNS.')
+              : fakeActiveInSystemProxy ? str.dnsFakeSystemProxyHint : null,
           trailing: MonoSwitch(
-            value: s.enableFakeDns,
-            onChanged: (v) => ctrl.updateSettings(
+            value: s.effectiveForCore.enableFakeDns,
+            onChanged: s.strictPrivacy ? null : (v) => ctrl.updateSettings(
               s.copyWith(dnsMode: v ? DnsMode.fakeIp : DnsMode.remote),
               reconnectIfActive: true,
             ),
           ),
-          onTap: () => ctrl.updateSettings(
+          onTap: s.strictPrivacy ? () => ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(str.isEn ? 'Strict privacy requires remote DNS.'
+                : 'Для строгой приватности нужен удалённый DNS.')))
+              : () => ctrl.updateSettings(
             s.copyWith(
               dnsMode: s.enableFakeDns ? DnsMode.remote : DnsMode.fakeIp,
             ),
@@ -3386,6 +3396,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }) {
     final p = context.mono;
     final str = TrosStrings.of(context);
+    ref.watch(trosProvider.select((st) => (st.runtime.phase.isActive, st.rules)));
+    final app = ref.read(trosProvider);
+    final plan = app.selectedXrayPlan;
+    final en = str.isEn;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -3454,6 +3468,53 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ],
           ),
         ],
+        if (Platform.isWindows && (s.effectiveForCore.connectionMode == ConnectionMode.tun ||
+            s.xrayTunMode == XrayTunMode.native) &&
+            (s.globalCore == VpnCoreType.auto || s.globalCore == VpnCoreType.xray)) ...[
+          const SizedBox(height: 20),
+          const _SectionLabel('Xray TUN'),
+          const SizedBox(height: 8),
+          MonoSegmentedControl<XrayTunMode>(
+            values: XrayTunMode.values,
+            selected: s.effectiveForCore.xrayTunMode,
+            labelBuilder: (mode) => switch (mode) {
+              XrayTunMode.compatible => en ? 'Compatible' : 'Совместимый',
+              XrayTunMode.auto => en ? 'Auto' : 'Авто',
+              XrayTunMode.native => en ? 'Native' : 'Прямой',
+            },
+            onChanged: (mode) {
+              if (s.strictPrivacy) {
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(
+                  en ? 'Strict privacy requires native Xray TUN.' : 'Строгой приватности нужен прямой Xray TUN.')));
+                return;
+              }
+              if (s.xrayTunMode != mode) {
+                ctrl.updateSettings(s.copyWith(xrayTunMode: mode));
+              }
+            },
+          ),
+          const SizedBox(height: 8),
+          Text(
+            switch (s.effectiveForCore.xrayTunMode) {
+              XrayTunMode.compatible => en
+                  ? 'sing-box handles TUN and passes traffic to Xray.'
+                  : 'sing-box принимает трафик TUN и передаёт его Xray.',
+              XrayTunMode.auto => plan?.bridge == true
+                  ? '${en ? "Compatible" : "Совместимый"} · ${plan?.reason}'
+                  : en ? 'Use Xray directly when the profile and components support it.'
+                       : 'Прямой TUN, если профиль и компоненты его поддерживают.',
+              XrayTunMode.native => plan?.reason ?? (en
+                  ? 'Xray handles TUN directly. Requires Xray 26.12.22+, Wintun and service 1.6.1+.'
+                  : 'TUN работает напрямую через Xray. Нужны Xray 26.12.22+, Wintun и служба 1.6.1+.'),
+            },
+            style: TextStyle(fontSize: 12, color: plan?.blocked == true ? p.statusAmber : p.fgMuted),
+          ),
+          if (app.runtime.phase.isActive)
+            Text(
+              en ? 'Changes apply on the next connection.' : 'Изменения вступят в силу при следующем подключении.',
+              style: TextStyle(fontSize: 12, color: p.fgMuted),
+            ),
+        ],
         const SizedBox(height: 16),
         Divider(color: p.border, height: 1),
         const SizedBox(height: 8),
@@ -3478,8 +3539,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   bin.coreType == VpnCoreType.xray ||
                   bin.coreType == VpnCoreType.mihomo);
           final isThisDownloading = downloadingCore == bin.coreType;
-          final needsWintun = bin.missingWintun &&
-              s.effectiveForCore.connectionMode == ConnectionMode.tun;
+          final needsWintun = app.needsWintunFor(bin.coreType);
           return Column(
             children: [
               if (idx > 0) Divider(color: p.border, height: 1),

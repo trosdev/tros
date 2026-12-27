@@ -211,6 +211,16 @@ enum SplitTunnelMode {
   }
 }
 
+/// Only affects Xray in TUN mode. Older settings keep their existing bridge.
+enum XrayTunMode {
+  compatible,
+  auto,
+  native;
+
+  static XrayTunMode fromJson(Object? value) =>
+      values.where((mode) => mode.name == value).firstOrNull ?? compatible;
+}
+
 enum TunStack {
   system('system', 'System'),
   mixed('mixed', 'Mixed'),
@@ -260,6 +270,7 @@ class AppSettings {
     this.warpLicenseKey = '',
     this.connectionMode = ConnectionMode.systemProxy,
     this.globalCore = VpnCoreType.auto,
+    this.xrayTunMode = XrayTunMode.compatible,
     this.routingMode = RoutingMode.rule,
     this.bypassLan = true,
     this.bypassRu = true,
@@ -356,6 +367,7 @@ class AppSettings {
 
   final ConnectionMode connectionMode;
   final VpnCoreType globalCore;
+  final XrayTunMode xrayTunMode;
   final RoutingMode routingMode;
   final bool bypassLan;
   final bool bypassRu;
@@ -513,6 +525,14 @@ class AppSettings {
         InboundsHelper.generateProxyPassword();
   }
 
+  bool get strictPrivacy => routingMode == RoutingMode.strict;
+
+  /// Stored protection cannot be downgraded by stale settings or imports.
+  AppSettings get withRequiredProtection => strictPrivacy
+      ? copyWith(killSwitch: true, killSwitchFirewallBlock: true,
+          killSwitchAllowLan: false, killSwitchHoldToStop: true)
+      : this;
+
   /// Effective core settings applying strict Kill Switch overrides transiently
   /// without mutating the user's saved preferences:
   /// - forces TUN mode with `strict_route: true`
@@ -521,6 +541,20 @@ class AppSettings {
   /// - disables the direct port (`directPortEnabled = false`)
   /// - prevents leaks through direct or split routes
   AppSettings get effectiveForCore {
+    if (strictPrivacy) {
+      return withRequiredProtection.copyWith(
+        connectionMode: ConnectionMode.tun, xrayTunMode: XrayTunMode.native,
+        strictRoute: true, bypassRu: false, bypassLan: false,
+        lanSharingEnabled: false, directPortEnabled: false,
+        keepLocalProxyInTun: false, dnsMode: DnsMode.remote,
+        siteSplitMode: SplitTunnelMode.disabled,
+        splitTunnelMode: SplitTunnelMode.disabled,
+      );
+    }
+    if (routingMode == RoutingMode.global && !killSwitch) {
+      return copyWith(bypassRu: false, siteSplitMode: SplitTunnelMode.disabled,
+          splitTunnelMode: SplitTunnelMode.disabled, directPortEnabled: false);
+    }
     if (!killSwitch) return this;
     return copyWith(
       connectionMode: ConnectionMode.tun,
@@ -541,9 +575,20 @@ class AppSettings {
   /// (and built-in RU/Microsoft direct rules) never leak traffic outside the tunnel.
   /// Direct LAN access is honored only when `killSwitchAllowLan == true`.
   List<RoutingRule> effectiveRulesForCore(List<RoutingRule> rules) {
+    if (strictPrivacy || routingMode == RoutingMode.global) {
+      return rules.where((r) =>
+        (!strictPrivacy && r.builtInKey == BuiltInRuleKeys.lan &&
+          (!killSwitch || killSwitchAllowLan)) ||
+        (r.action == RoutingAction.block &&
+          (!r.isBuiltIn || r.builtInKey == BuiltInRuleKeys.ads))).toList();
+    }
     if (!killSwitch) return rules;
     return rules.where((r) {
-      if (r.action != RoutingAction.direct) return true;
+      if (r.builtInKey == BuiltInRuleKeys.ru ||
+          r.builtInKey == BuiltInRuleKeys.microsoft) {
+        return false;
+      }
+      if (r.builtInKey != BuiltInRuleKeys.lan && r.action != RoutingAction.direct) return true;
       return r.builtInKey == BuiltInRuleKeys.lan && killSwitchAllowLan;
     }).toList();
   }
@@ -581,6 +626,7 @@ class AppSettings {
     String? warpLicenseKey,
     ConnectionMode? connectionMode,
     VpnCoreType? globalCore,
+    XrayTunMode? xrayTunMode,
     RoutingMode? routingMode,
     bool? bypassLan,
     bool? bypassRu,
@@ -684,6 +730,7 @@ class AppSettings {
       warpLicenseKey: warpLicenseKey ?? this.warpLicenseKey,
       connectionMode: connectionMode ?? this.connectionMode,
       globalCore: globalCore ?? this.globalCore,
+      xrayTunMode: xrayTunMode ?? this.xrayTunMode,
       routingMode: routingMode ?? this.routingMode,
       bypassLan: bypassLan ?? this.bypassLan,
       bypassRu: bypassRu ?? this.bypassRu,
@@ -773,6 +820,7 @@ class AppSettings {
         'warpLicenseKey': warpLicenseKey,
         'connectionMode': connectionMode.id,
         'globalCore': globalCore.id,
+        'xrayTunMode': xrayTunMode.name,
         'routingMode': routingMode.id,
         'bypassLan': bypassLan,
         'bypassRu': bypassRu,
@@ -889,6 +937,7 @@ class AppSettings {
       warpLicenseKey: (json['warpLicenseKey'] as String?)?.trim() ?? '',
       connectionMode: ConnectionMode.fromId(json['connectionMode'] as String?),
       globalCore: VpnCoreType.fromId(json['globalCore'] as String?),
+      xrayTunMode: XrayTunMode.fromJson(json['xrayTunMode']),
       routingMode: RoutingMode.fromId(json['routingMode'] as String?),
       bypassLan: json['bypassLan'] as bool? ?? true,
       bypassRu: json['bypassRu'] as bool? ?? true,
@@ -994,7 +1043,7 @@ class AppSettings {
           TlsTricksHelper.defaultUtlsFingerprint,
       autoStart: json['autoStart'] as bool? ?? false,
       autoConnect: json['autoConnect'] as bool? ?? false,
-    );
+    ).withRequiredProtection;
   }
 
   static String _resolveLoadedProxyPassword(Map<String, dynamic> json) {

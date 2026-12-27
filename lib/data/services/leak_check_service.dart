@@ -344,7 +344,7 @@ class LeakCheckService {
 
     return FirewallCheckSnapshot(
       serviceReachable: serviceStatus.reachable,
-      serviceKillSwitchActive: serviceStatus.killSwitch,
+      serviceKillSwitchActive: serviceStatus.hasWfpFilters,
       osOutboundBlocked: osBlocked,
       trosRulesDetected: rulesFound,
       serviceVersion: serviceStatus.version,

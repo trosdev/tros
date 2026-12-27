@@ -97,7 +97,7 @@ class _WindowsSetupScreenState extends ConsumerState<WindowsSetupScreen> {
       final current = app.downloadingCore;
       final name = current == null
           ? null
-          : current == SetupPart.mihomo.engine && app.needsWintun
+          : app.needsWintunFor(current)
           ? 'wintun.dll'
           : SetupPart.forEngine(current).label;
       final status = app.isManagingService
@@ -194,8 +194,8 @@ class _WindowsSetupScreenState extends ConsumerState<WindowsSetupScreen> {
       return _Layout(
         title: en ? 'Choose components' : 'Выберите компоненты',
         detail: en
-            ? 'You need at least one compatible core. TUN and Kill Switch require the Windows service.${plan.tun ? ' Xray in TUN mode also needs sing-box.' : ''}'
-            : 'Нужно хотя бы одно совместимое ядро. Для TUN и Kill Switch нужна служба Windows.${plan.tun ? ' В режиме TUN для Xray нужен ещё и sing-box.' : ''}',
+            ? 'Select at least one compatible core. TUN and Kill Switch require the Windows service.${plan.nativeXray ? ' Native Xray TUN includes Wintun.' : ''}'
+            : 'Нужно хотя бы одно совместимое ядро. Для TUN и Kill Switch нужна служба Windows.${plan.nativeXray ? ' В прямом режиме Xray установится и Wintun.' : ''}',
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -356,11 +356,11 @@ class _WindowsSetupScreenState extends ConsumerState<WindowsSetupScreen> {
       en
           ? (
               'Could not install wintun.dll',
-              'Mihomo is installed. TUN also needs wintun.dll. Retry to download only the missing file.',
+              '$name is installed. TUN also needs wintun.dll. Retry to download only the missing file.',
             )
           : (
               'Не удалось установить wintun.dll',
-              'Mihomo уже установлен. Для режима TUN нужен ещё wintun.dll. Нажмите «Повторить», чтобы скачать только этот файл.',
+              '$name уже установлен. Для режима TUN нужен ещё wintun.dll. Нажмите «Повторить», чтобы скачать только этот файл.',
             ),
     SetupIssue.cancelled =>
       en ? ('Download cancelled', '') : ('Загрузка отменена', ''),

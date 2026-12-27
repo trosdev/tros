@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:ffi/ffi.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:tros/data/services/auto_select_service.dart';
@@ -26,7 +28,6 @@ import 'package:tros/engine/builders/singbox_config_builder.dart';
 import 'package:tros/engine/builders/singbox_tun_precore_builder.dart';
 import 'package:tros/engine/builders/xray_config_builder.dart';
 import 'package:tros/engine/orchestrator/core_orchestrator.dart';
-import 'package:tros/engine/platform/windows/windows_dns_cache.dart';
 import 'package:tros/engine/platform/windows/windows_job_object.dart';
 import 'package:tros/engine/platform/windows/windows_process_list.dart';
 import 'package:tros/engine/platform/windows/windows_registry_ffi.dart';
@@ -34,6 +35,8 @@ import 'package:tros/engine/platform/windows/windows_service_client.dart';
 import 'package:tros/engine/telemetry/xray_grpc_stats_client.dart';
 
 String _resolveLiveCoresDir() {
+  final override = Platform.environment['TROS_TEST_CORES_DIR'];
+  if (override != null && override.isNotEmpty) return override;
   final appData = Platform.environment['APPDATA'];
   if (appData != null) {
     final canonical = p.join(appData, 'com.tros', 'tros', 'cores');
@@ -45,6 +48,8 @@ String _resolveLiveCoresDir() {
 }
 
 String _resolveLiveRuleSetsDir() {
+  final override = Platform.environment['TROS_TEST_RULESETS_DIR'];
+  if (override != null && override.isNotEmpty) return override;
   final appData = Platform.environment['APPDATA'];
   if (appData != null) {
     final canonical = p.join(appData, 'com.tros', 'tros', 'rulesets');
@@ -56,6 +61,7 @@ String _resolveLiveRuleSetsDir() {
 }
 
 void main() {
+  final serviceExe = p.join(Directory.current.path, 'native', 'cores', 'tros-service.exe');
   final coresDir = _resolveLiveCoresDir();
   final ruleSetsDir = _resolveLiveRuleSetsDir();
   final hasLiveBinaries = Platform.isWindows &&
@@ -63,26 +69,52 @@ void main() {
       File(p.join(coresDir, 'xray.exe')).existsSync();
 
   group('Live Windows Multi-Core Integration', () {
-    test('WindowsRegistryFfi reads, writes, and deletes HKCU values with 0 reg.exe spawns', () {
-      if (!Platform.isWindows) return;
-      const testSubKey = r'Software\tros_selftest_ffi';
-      expect(WindowsRegistryFfi.writeDword(testSubKey, 'TestDword', 42), isTrue);
-      expect(WindowsRegistryFfi.readDword(testSubKey, 'TestDword'), 42);
-      expect(WindowsRegistryFfi.valueExists(testSubKey, 'TestDword'), isTrue);
-
-      expect(
-        WindowsRegistryFfi.writeString(testSubKey, 'TestStr', '127.0.0.1:20808'),
-        isTrue,
-      );
-      expect(
-        WindowsRegistryFfi.readString(testSubKey, 'TestStr'),
-        '127.0.0.1:20808',
-      );
-
-      expect(WindowsRegistryFfi.deleteValue(testSubKey, 'TestDword'), isTrue);
-      expect(WindowsRegistryFfi.deleteValue(testSubKey, 'TestStr'), isTrue);
-      expect(WindowsRegistryFfi.valueExists(testSubKey, 'TestDword'), isFalse);
+    late XrayConfigBuilder xray;
+    bool requireCores() {
+      if (!hasLiveBinaries) markTestSkipped('Requires Windows, sing-box and Xray');
+      return hasLiveBinaries;
+    }
+    setUpAll(() async {
+      if (!hasLiveBinaries) return;
+      final version = await Process.run(p.join(coresDir, 'xray.exe'), ['version']);
+      expect(version.exitCode, 0, reason: version.stderr.toString());
+      xray = XrayConfigBuilder(versionText: version.stdout.toString());
     });
+    test('WindowsRegistryFfi uses an isolated private hive for all value types', () async {
+      final dir = await Directory.systemTemp.createTemp('tros-hive-');
+      addTearDown(() => dir.delete(recursive: true));
+      final dll = DynamicLibrary.open('advapi32.dll');
+      final loadHive = dll.lookupFunction<
+          Int32 Function(Pointer<Utf16>, Pointer<IntPtr>, Uint32, Uint32, Uint32),
+          int Function(Pointer<Utf16>, Pointer<IntPtr>, int, int, int)>('RegLoadAppKeyW');
+      final closeHive = dll.lookupFunction<Int32 Function(IntPtr), int Function(int)>('RegCloseKey');
+      final path = p.join(dir.path, 'test.hiv').toNativeUtf16();
+      final handle = calloc<IntPtr>();
+      const readWrite = 0x2001f, processOnly = 1;
+      try {
+        expect(loadHive(path, handle, readWrite, processOnly, 0), 0);
+        final hive = handle.value;
+        expect(hive, isPositive);
+        try {
+          const key = 'fixture';
+          expect(WindowsRegistryFfi.valueExists(key, 'n', root: hive), isFalse);
+          expect(WindowsRegistryFfi.writeDword(key, 'n', 42, root: hive), isTrue);
+          expect(WindowsRegistryFfi.readDword(key, 'n', root: hive), 42);
+          expect(WindowsRegistryFfi.writeString(key, 's', 'проверка', root: hive), isTrue);
+          expect(WindowsRegistryFfi.readString(key, 's', root: hive), 'проверка');
+          for (final name in ['n', 's']) {
+            expect(WindowsRegistryFfi.valueExists(key, name, root: hive), isTrue);
+            expect(WindowsRegistryFfi.deleteValue(key, name, root: hive), isTrue);
+            expect(WindowsRegistryFfi.valueExists(key, name, root: hive), isFalse);
+          }
+        } finally {
+          expect(closeHive(hive), 0);
+        }
+      } finally {
+        calloc.free(handle);
+        malloc.free(path);
+      }
+    }, skip: !Platform.isWindows);
 
     test('WindowsJobObject creates native job and terminates child cleanly', () async {
       if (!Platform.isWindows) return;
@@ -102,7 +134,7 @@ void main() {
     });
 
     test('Native sing-box WireGuard endpoint config passes live sing-box check', () async {
-      if (!hasLiveBinaries) return;
+      if (!requireCores()) return;
       final tempDir = await Directory.systemTemp.createTemp('tros_wg_sb_');
       try {
         final wgProfile = ServerProfile(
@@ -136,7 +168,7 @@ void main() {
     });
 
     test('3-hop Chain (Entry VLESS -> Main VLESS -> Exit WARP) passes live sing-box, Xray, and Mihomo config checks', () async {
-      if (!hasLiveBinaries) return;
+      if (!requireCores()) return;
       final tempDir = await Directory.systemTemp.createTemp('tros_chain_check_');
       try {
         final now = DateTime(2026);
@@ -198,7 +230,7 @@ void main() {
         expect(sbRes.exitCode, 0, reason: 'sing-box 3-hop chain failed: ${sbRes.stderr}');
 
         // 2. Live Xray-core run -test
-        final xrBuilt = const XrayConfigBuilder().build(
+        final xrBuilt = xray.build(
           profile: mainProf,
           settings: settings,
           rules: const [],
@@ -239,7 +271,7 @@ void main() {
     test(
       'Real sing-box <-> Xray (with live gRPC telemetry!) <-> Mihomo switch & batch URL-test',
       () async {
-        if (!hasLiveBinaries) return;
+        if (!requireCores()) return;
 
         final tempRuntime = await Directory.systemTemp.createTemp('tros_live_test_');
         final logs = <LogEntry>[];
@@ -270,6 +302,8 @@ void main() {
           const settings = AppSettings(
             connectionMode: ConnectionMode.manual,
             mixedPort: 24808,
+            dnsMode: DnsMode.remote,
+            connectionTestUrl: 'http://127.0.0.1:1/generate_204',
             bypassLan: true,
             bypassRu: true,
             blockAds: true,
@@ -367,14 +401,14 @@ void main() {
           final xrPid = latestState.activePid!;
           expect(xrPid, isNot(sbPid));
 
-          final grpc = XrayGrpcStatsClient(port: 19091);
+          final grpc = XrayGrpcStatsClient(port: orchestrator.activeControlPort);
           try {
-            final s1 = await grpc.queryOutboundTraffic();
-            final s2 = await grpc.queryOutboundTraffic();
+            final s1 = await grpc.queryOutboundTraffic(reset: false);
+            final s2 = await grpc.queryOutboundTraffic(reset: false);
             expect(s1, isNotNull, reason: 'Xray gRPC 1st query failed');
             expect(s2, isNotNull, reason: 'Xray gRPC 2nd query on persistent h2c failed');
-            expect(s1!.downBytes, greaterThanOrEqualTo(0));
-            expect(s2!.upBytes, greaterThanOrEqualTo(0));
+            expect(s2!.downBytes, greaterThanOrEqualTo(s1!.downBytes));
+            expect(s2.upBytes, greaterThanOrEqualTo(s1.upBytes));
           } finally {
             await grpc.close();
           }
@@ -416,7 +450,10 @@ void main() {
 
           // 7. Batch URL-test via single ephemeral sing-box Clash API process
           final batchRes = await RealDelayService.measureBatch(
-            profiles: [singBoxProfile, hy2Profile],
+            profiles: [
+              for (final item in [singBoxProfile, hy2Profile])
+                item.copyWith(address: '127.0.0.1', port: 1),
+            ],
             settings: settings,
             installedBinaries: {
               VpnCoreType.singBox: sb.resolvedPath!,
@@ -435,19 +472,28 @@ void main() {
     );
 
     test(
-      'Hardened Go tros-service.exe v1.1.0: allowlist blocks cmd.exe, detects crashes & validates TUN pre-core',
+      'Hardened Go tros-service.exe: allowlist blocks cmd.exe, detects crashes & validates TUN pre-core',
       () async {
-        final serviceExe = p.join(coresDir, 'tros-service.exe');
-        final singBoxExe = p.join(coresDir, 'sing-box.exe');
-        if (!Platform.isWindows ||
-            !File(serviceExe).existsSync() ||
-            !File(singBoxExe).existsSync()) {
+        // Elevated service startup can sweep the host's WFP filters. Never
+        // run it in this suite. Recovery markers must also be private.
+        final isAdmin = DynamicLibrary.open('shell32.dll')
+            .lookupFunction<Int32 Function(), int Function()>('IsUserAnAdmin');
+        if (isAdmin() != 0) {
+          markTestSkipped('Requires a non-elevated Windows process');
           return;
         }
-
-        final tempDir = await Directory.systemTemp.createTemp('tros_svc_test_');
+        // AppData and system Temp are deliberately ineligible as core roots.
+        final scratch = await Directory(p.join(Directory.current.path, 'build')).create();
+        final tempDir = await scratch.createTemp('tros_svc_test_');
+        addTearDown(() => tempDir.delete(recursive: true));
         final tokenPath = p.join(tempDir.path, 'service.token');
-        const ipcPort = 24899;
+        final privateCores = await Directory(p.join(tempDir.path, 'tros', 'cores')).create(recursive: true);
+        final singBoxExe = (await File(p.join(coresDir, 'sing-box.exe')).copy(
+          p.join(privateCores.path, 'sing-box.exe'),
+        )).path;
+        final free = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        final ipcPort = free.port;
+        await free.close();
 
         // 1. Validate Xray TUN pre-core config (with custom process rule + ads + RU) live!
         final preCoreJson = SingBoxTunPreCoreBuilder.build(
@@ -487,10 +533,19 @@ void main() {
           reason: 'Xray TUN pre-core config failed sing-box check: ${checkRes.stderr}',
         );
 
-        // 2. Launch hardened Go tros-service.exe v1.1.0
+        // Console mode only. No installation, recovery of live state or TUN.
         final svcProc = await Process.start(
           serviceExe,
           ['--port', '$ipcPort', '--token-file', tokenPath, 'run'],
+          workingDirectory: tempDir.path,
+          includeParentEnvironment: false,
+          environment: {
+            for (final entry in Platform.environment.entries)
+              if (const {'SYSTEMROOT', 'WINDIR', 'PATH', 'TEMP', 'TMP'}.contains(entry.key.toUpperCase()))
+                entry.key: entry.value,
+            'ProgramData': tempDir.path,
+            'APPDATA': tempDir.path,
+          },
         );
         final client = WindowsServiceClient(
           port: ipcPort,
@@ -505,7 +560,11 @@ void main() {
             await Future<void>.delayed(const Duration(milliseconds: 150));
           }
           expect(health.reachable, isTrue);
-          expect(health.version, isNotEmpty);
+          expect(health.version, WindowsServiceClient.expectedServiceVersion);
+          expect(health.elevated, isFalse);
+          expect((await client.pollLogsAndStatus(0)).logs, isNotEmpty);
+          await client.stopCore();
+          expect((await client.pollLogsAndStatus(0)).logs, isEmpty);
           expect(health.running, isFalse);
 
           // Unauthorized token rejected!
@@ -516,54 +575,49 @@ void main() {
           await expectLater(badClient.stopCore(), throwsStateError);
           badClient.dispose();
 
-          // SECURITY CHECK: Arbitrary binary execution (cmd.exe) MUST be rejected (403 forbidden)!
-          await expectLater(
-            client.startCore(
-              coreType: 'sing-box',
-              binaryPath: r'C:\Windows\System32\cmd.exe',
-              args: ['/c', 'whoami'],
-              workingDir: tempDir.path,
-            ),
-            throwsA(
-              isA<StateError>().having(
-                (e) => e.message,
-                'message',
-                contains('forbidden'),
-              ),
-            ),
-          );
-
-          // SECURITY CHECK: Illegal flags on real sing-box.exe MUST be rejected!
-          await expectLater(
-            client.startCore(
-              coreType: 'sing-box',
-              binaryPath: singBoxExe,
-              args: ['version'],
-              workingDir: tempDir.path,
-            ),
-            throwsStateError,
-          );
-
-          // Authorized start of valid minimal sing-box config
+          final forbidden = throwsA(isA<StateError>().having(
+            (e) => e.message, 'message', contains('forbidden'),
+          ));
+          await expectLater(client.installCore('cmd.exe'), forbidden);
+          final untrusted = await File(singBoxExe).copy(p.join(tempDir.path, 'sing-box.exe'));
+          final local = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+          final readyPort = local.port;
+          await local.close();
           final minimalCfg = p.join(tempDir.path, 'sb_min.json');
           await File(minimalCfg).writeAsString('''
 {
-  "inbounds": [{"type": "mixed", "tag": "m", "listen": "127.0.0.1", "listen_port": 24822}],
+  "inbounds": [{"type": "mixed", "tag": "m", "listen": "127.0.0.1", "listen_port": $readyPort}],
   "outbounds": [{"type": "direct", "tag": "direct"}]
 }
 ''');
+          for (final (binary, args) in [
+            (r'C:\Windows\System32\cmd.exe', ['/c', 'exit']),
+            (singBoxExe, ['version']),
+            (untrusted.path, ['run', '-c', minimalCfg]),
+          ]) {
+            await expectLater(client.startCore(
+              coreType: 'sing-box', binaryPath: binary, args: args, workingDir: tempDir.path,
+            ), forbidden);
+          }
+          const owner = '00000000-0000-4000-8000-000000000001';
           final started = await client.startCore(
+            runToken: owner,
             coreType: 'sing-box',
             binaryPath: singBoxExe,
             args: ['run', '-c', minimalCfg],
             workingDir: tempDir.path,
-            readyPort: 24822,
+            readyPort: readyPort,
           );
           expect(started.running, isTrue);
           expect(started.pids.length, 1);
+          expect(started.runToken, owner);
+          final stale = await client.stopCore(runToken: '00000000-0000-4000-8000-000000000002');
+          expect(stale.running, isTrue);
+          expect(stale.pids, started.pids);
+          expect(stale.runToken, owner);
 
           // Verify crash sync: kill child process externally -> pollLogsAndStatus reports running=false!
-          Process.killPid(started.pids.first);
+          expect(Process.killPid(started.pids.single), isTrue);
           ServicePollResult? afterCrash;
           for (var i = 0; i < 15; i++) {
             await Future<void>.delayed(const Duration(milliseconds: 120));
@@ -584,19 +638,18 @@ void main() {
             await svcProc.exitCode.timeout(const Duration(seconds: 2));
           } catch (_) {
             svcProc.kill(ProcessSignal.sigkill);
-          }
-          if (tempDir.existsSync()) {
-            await tempDir.delete(recursive: true);
+            await svcProc.exitCode;
           }
         }
       },
+      skip: !hasLiveBinaries || !File(serviceExe).existsSync(),
       timeout: const Timeout(Duration(seconds: 30)),
     );
 
     test(
       'LIVE multi-node Auto Select: sing-box check (+ Chain), Mihomo Spread (-t + Chain), and live zero-drop Clash API node switch',
       () async {
-        if (!hasLiveBinaries) return;
+        if (!requireCores()) return;
 
         final tempDir = await Directory.systemTemp.createTemp('tros_as_live_');
         final now = DateTime(2026);
@@ -734,7 +787,7 @@ void main() {
             await mhFile.writeAsString(mhCfg.configContent);
             final mhCheck = await Process.run(
               mhExe,
-              ['-t', '-f', mhFile.path],
+              ['-t', '-d', tempDir.path, '-f', mhFile.path],
               workingDirectory: tempDir.path,
             );
             expect(
@@ -836,10 +889,12 @@ void main() {
         // 1. Live Win32 CreateToolhelp32Snapshot FFI test on Windows
         final running = WindowsProcessList.listRunningApps();
         expect(running, isNotEmpty);
-        expect(running.every((e) => e == e.toLowerCase() && e.endsWith('.exe')), isTrue);
-        expect(running.contains('svchost.exe'), isFalse);
+        final names = running.map((name) => name.toLowerCase()).toSet();
+        expect(names, hasLength(running.length));
+        expect(names.every((name) => name.endsWith('.exe')), isTrue);
+        expect(names, isNot(contains('svchost.exe')));
 
-        if (!hasLiveBinaries) return;
+        if (!requireCores()) return;
 
         final tempDir = await Directory.systemTemp.createTemp('tros_rt_live_');
         final now = DateTime(2026);
@@ -897,7 +952,7 @@ void main() {
           );
 
           // Validate Xray-core 26 (IPIfNonMatch, QUIC block, inverted directDns default)
-          final xrCfg = const XrayConfigBuilder().build(
+          final xrCfg = xray.build(
             profile: node,
             settings: settings,
             rules: rules,
@@ -929,7 +984,7 @@ void main() {
             await mhFile.writeAsString(mhCfg.configContent);
             final mhCheck = await Process.run(
               mhExe,
-              ['-t', '-f', mhFile.path],
+              ['-t', '-d', tempDir.path, '-f', mhFile.path],
               workingDirectory: tempDir.path,
             );
             expect(
@@ -949,16 +1004,9 @@ void main() {
     );
 
     test(
-      'LIVE DNS validation: sing-box 1.14 (optimistic+cache_file+DoQ/DoH/DHCP+FakeIP exceptions), Xray 26, Mihomo 1.19 & Win32 DNS cache flush',
+      'LIVE DNS validation: sing-box 1.14 (optimistic+cache_file+DoQ/DoH/DHCP+FakeIP exceptions), Xray 26, Mihomo 1.19',
       () async {
-        final coresDir = _resolveLiveCoresDir();
-        if (!File(p.join(coresDir, 'sing-box.exe')).existsSync() ||
-            !File(p.join(coresDir, 'xray.exe')).existsSync()) {
-          return;
-        }
-
-        // Verify Win32 DnsFlushResolverCache FFI runs cleanly without crashing.
-        expect(WindowsDnsCache.flushSystemDnsCache(), isTrue);
+        if (!requireCores()) return;
 
         final tempDir = await Directory.systemTemp.createTemp('tros_dns_live_');
         final node = ServerProfile(
@@ -1109,7 +1157,7 @@ void main() {
             );
 
             // 3. Xray-core 26 -test
-            final xrCfg = const XrayConfigBuilder().build(
+            final xrCfg = xray.build(
               profile: node,
               settings: s,
               rules: r,
@@ -1142,7 +1190,7 @@ void main() {
               await mhFile.writeAsString(mhCfg.configContent);
               final mhCheck = await Process.run(
                 mhExe,
-                ['-t', '-f', mhFile.path],
+                ['-t', '-d', tempDir.path, '-f', mhFile.path],
                 workingDirectory: tempDir.path,
               );
               expect(
@@ -1165,11 +1213,7 @@ void main() {
     test(
       'LIVE Inbounds validation: sing-box 1.14, Xray 26 (auth+LAN+direct+TUN bridge), Mihomo 1.19 (listeners+proxy:DIRECT) & live port check',
       () async {
-        final coresDir = _resolveLiveCoresDir();
-        if (!File(p.join(coresDir, 'sing-box.exe')).existsSync() ||
-            !File(p.join(coresDir, 'xray.exe')).existsSync()) {
-          return;
-        }
+        if (!requireCores()) return;
 
         // Verify live socket availability check works cleanly on an ephemeral port.
         final probeSock = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
@@ -1289,7 +1333,7 @@ void main() {
             }
 
             // Xray-core 26 -test (verifies accounts/auth, lan-http-in, lan-socks-in, direct-in, TUN bridge!)
-            final xrCfg = const XrayConfigBuilder().build(
+            final xrCfg = xray.build(
               profile: node,
               settings: s,
               rules: r,
@@ -1322,7 +1366,7 @@ void main() {
               await mhFile.writeAsString(mhCfg.configContent);
               final mhCheck = await Process.run(
                 mhExe,
-                ['-t', '-f', mhFile.path],
+                ['-t', '-d', tempDir.path, '-f', mhFile.path],
                 workingDirectory: tempDir.path,
               );
               expect(
@@ -1345,7 +1389,7 @@ void main() {
     test(
       'TLS tricks configs validate live against sing-box 1.14, Xray 26 (zero deprecation warnings!), and Mihomo 1.19',
       () async {
-        if (!hasLiveBinaries) return;
+        if (!requireCores()) return;
 
         final tempDir = await Directory.systemTemp.createTemp('tros_tlstricks_live_');
         final tlsNode = ServerProfile(
@@ -1453,7 +1497,7 @@ void main() {
             ('xr_tls', tlsNode, null as ChainContext?),
             ('xr_chain', realityNode, ChainContext(entryHop: tlsNode)),
           ]) {
-            final built = const XrayConfigBuilder().build(
+            final built = xray.build(
               profile: entry.$2,
               settings: fullTricks,
               rules: const [],
@@ -1490,7 +1534,7 @@ void main() {
               await f.writeAsString(built.configContent);
               final res = await Process.run(
                 mhExe,
-                ['-t', '-f', f.path],
+                ['-t', '-d', tempDir.path, '-f', f.path],
                 workingDirectory: tempDir.path,
               );
               expect(
@@ -1513,7 +1557,7 @@ void main() {
               dnsMode: DnsMode.fakeIp,
               tlsFragmentEnabled: true,
             );
-            final xrTunBuilt = const XrayConfigBuilder().build(
+            final xrTunBuilt = xray.build(
               profile: tlsNode,
               settings: tunInclude,
               rules: RoutingRule.defaultBuiltInRules(),
@@ -1592,7 +1636,7 @@ rules:
             await yamlFile.writeAsString(mhRawBuilt.configContent);
             final mhRawRes = await Process.run(
               mhExe,
-              ['-t', '-f', yamlFile.path],
+              ['-t', '-d', tempDir.path, '-f', yamlFile.path],
               workingDirectory: tempDir.path,
             );
             expect(
@@ -1613,12 +1657,9 @@ rules:
     test(
       'LIVE Hiddify JSON round-trip: real Hiddify full export (VLESS+REALITY+tls_fragment, WS+early_data+brutal, H2, Hy2, TUIC, SSH, SOCKS, HTTP, WARP, detour) passes live xray.exe & sing-box.exe validation',
       () async {
-        final coresDir = _resolveLiveCoresDir();
         final sbExe = p.join(coresDir, 'sing-box.exe');
         final xrExe = p.join(coresDir, 'xray.exe');
-        if (!File(sbExe).existsSync() || !File(xrExe).existsSync()) {
-          return;
-        }
+        if (!requireCores()) return;
 
         const hiddifyExport = '''
         // Full real-world Hiddify JSON export with inbounds, groups, TLS tricks, detour & WARP
@@ -1859,7 +1900,7 @@ rules:
                   ).supported,
                 );
             if (xrayCompat) {
-              final xrBuilt = const XrayConfigBuilder().build(
+              final xrBuilt = xray.build(
                 profile: prof,
                 settings: tunSettings,
                 rules: rules,
@@ -1892,9 +1933,11 @@ rules:
     test(
       'LIVE RealDelayService launches xray.exe on conflict-free ports and completes real HTTP proxy probe + captures failure diagnostics',
       () async {
-        final coresDir = _resolveLiveCoresDir();
         final xrExe = p.join(coresDir, 'xray.exe');
-        if (!File(xrExe).existsSync()) return;
+        if (!File(xrExe).existsSync()) {
+          markTestSkipped('Requires Xray');
+          return;
+        }
 
         // 1. Spin up a local HTTP 204 target AND a minimal loopback SOCKS5 relay
         //    so RealDelayService.measure() runs a real xray.exe process end-to-end
@@ -1962,6 +2005,7 @@ rules:
           final activeOrch = CoreOrchestrator(
             customCoresDir: coresDir,
             customRuntimeRootDir: activeTempDir.path,
+            customRuleSetsDir: ruleSetsDir,
             enableSystemProxy: false,
             onStateChanged: (_) {},
             onLog: (_) {},
@@ -2074,106 +2118,9 @@ rules:
     );
 
     test(
-      'LIVE tros-service.exe v1.2.0 clears buffered logs on Stop/Start so new sessions never see stale logs',
-      () async {
-        final builtSvc = p.join(
-          Directory.current.path,
-          'native',
-          'cores',
-          'tros-service.exe',
-        );
-        if (!File(builtSvc).existsSync()) return;
-
-        final tempDir = await Directory.systemTemp.createTemp('tros_svc_log_');
-        final freeSock = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-        final svcPort = freeSock.port;
-        await freeSock.close();
-        final tokenPath = p.join(tempDir.path, 'service.token');
-
-        final svcProc = await Process.start(
-          builtSvc,
-          ['-port', '$svcPort', '-token-file', tokenPath, 'run'],
-          workingDirectory: tempDir.path,
-        );
-        final client = WindowsServiceClient(
-          port: svcPort,
-          tokenFilePath: tokenPath,
-        );
-        try {
-          var healthy = const TrosServiceStatus();
-          for (var i = 0; i < 25; i++) {
-            healthy = await client.checkHealth();
-            if (healthy.reachable) break;
-            await Future<void>.delayed(const Duration(milliseconds: 120));
-          }
-          expect(healthy.reachable, isTrue);
-          expect(healthy.version, WindowsServiceClient.expectedServiceVersion);
-
-          // Initial boot log is present before Stop().
-          final initial = await client.pollLogsAndStatus(0);
-          expect(initial.logs, isNotEmpty);
-
-          // Stop() must clear buffered logs cleanly while keeping service alive.
-          await client.stopCore();
-          final afterStop = await client.pollLogsAndStatus(0);
-          expect(
-            afterStop.logs,
-            isEmpty,
-            reason: 'Expected Stop() to clear service log buffer, got ${afterStop.logs.length} items',
-          );
-
-          // P0.1 LIVE security check: user-writable %APPDATA% core binary MUST be rejected (403 forbidden)!
-          final appData = Platform.environment['APPDATA'];
-          if (appData != null) {
-            final appDataSb = p.join(appData, 'com.tros', 'tros', 'cores', 'sing-box.exe');
-            if (File(appDataSb).existsSync()) {
-              final dummyCfg = p.join(tempDir.path, 'min.json');
-              await File(dummyCfg).writeAsString('{"inbounds":[],"outbounds":[]}');
-              await expectLater(
-                client.startCore(
-                  coreType: 'sing-box',
-                  binaryPath: appDataSb,
-                  args: ['run', '-c', dummyCfg],
-                  workingDir: tempDir.path,
-                ),
-                throwsA(
-                  isA<StateError>().having(
-                    (e) => e.message,
-                    'message',
-                    contains('forbidden'),
-                  ),
-                ),
-              );
-            }
-          }
-
-          // P0.1 LIVE security check: /core/install rejects untrusted coreType with 403 forbidden!
-          await expectLater(
-            client.installCore('cmd.exe'),
-            throwsA(
-              isA<StateError>().having(
-                (e) => e.message,
-                'message',
-                contains('forbidden'),
-              ),
-            ),
-          );
-        } finally {
-          client.dispose();
-          svcProc.kill();
-          await Future<void>.delayed(const Duration(milliseconds: 200));
-          if (tempDir.existsSync()) {
-            await tempDir.delete(recursive: true);
-          }
-        }
-      },
-      timeout: const Timeout(Duration(seconds: 20)),
-    );
-
-    test(
       'LIVE quiet & debug logging configs validate cleanly on xray.exe, sing-box.exe, and mihomo.exe',
       () async {
-        if (!hasLiveBinaries) return;
+        if (!requireCores()) return;
         final tempDir = await Directory.systemTemp.createTemp('tros_log_live_');
         try {
           final prof = ServerProfile(
@@ -2200,7 +2147,7 @@ rules:
 
             final xrFile = File(p.join(tempDir.path, 'xr_$label.json'));
             await xrFile.writeAsString(
-              const XrayConfigBuilder()
+              xray
                   .build(profile: prof, settings: settings, rules: const [], controlPort: 24981)
                   .configContent,
               flush: true,
@@ -2262,7 +2209,7 @@ rules:
       },
       timeout: const Timeout(Duration(seconds: 30)),
     );
-  });
+  }, skip: !Platform.isWindows);
 }
 
 /// Minimal RFC 1928 SOCKS5 TCP CONNECT relay bound to loopback for live
@@ -2316,7 +2263,8 @@ Future<void> _handleSocks5Client(Socket client) async {
     final port = (buf[headerLen - 2] << 8) | buf[headerLen - 1];
     final leftover = buf.sublist(headerLen);
 
-    upstream = await Socket.connect(host, port, timeout: const Duration(seconds: 3));
+    if (host != InternetAddress.loopbackIPv4.address) return;
+    upstream = await Socket.connect(InternetAddress.loopbackIPv4, port, timeout: const Duration(seconds: 3));
     client.add(const [5, 0, 0, 1, 127, 0, 0, 1, 0, 0]);
     await client.flush();
     if (leftover.isNotEmpty) {

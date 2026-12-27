@@ -10,10 +10,15 @@ class TrosServiceStatus {
   const TrosServiceStatus({
     this.reachable = false,
     this.running = false,
+    this.nativeXrayTun = false,
+    this.nativeSession = '',
+    this.runToken = '',
     this.elevated = false,
     this.killSwitch = false,
     this.killSwitchBackend = '',
     this.killSwitchFilters = 0,
+    this.protectionVerified = false,
+    this.strictPrivacy = false,
     this.coreType = '',
     this.pids = const [],
     this.awgTunnel = '',
@@ -23,10 +28,17 @@ class TrosServiceStatus {
 
   final bool reachable;
   final bool running;
+  final bool nativeXrayTun;
+  final String nativeSession;
+  final String runToken;
   final bool elevated;
   final bool killSwitch;
   final String killSwitchBackend;
   final int killSwitchFilters;
+  final bool protectionVerified;
+  final bool strictPrivacy;
+  bool get hasWfpFilters => reachable && elevated && killSwitch &&
+      killSwitchBackend == 'wfp' && killSwitchFilters > 0;
   final String coreType;
   final List<int> pids;
   final String awgTunnel;
@@ -35,6 +47,18 @@ class TrosServiceStatus {
 
   bool get supportsCoreInstall => isServiceVersionAtLeast(version, 1, 4, 0);
   bool get supportsWfpKillSwitch => isServiceVersionAtLeast(version, 1, 5, 0);
+  bool get supportsOwnedRuns =>
+      supportsNativeXrayTun && isServiceVersionAtLeast(version, 1, 6, 2);
+  bool get supportsNetworkMetrics => supportsOwnedRuns;
+  bool get supportsNativeXrayTun =>
+      reachable && elevated && RegExp(r'^\d+\.\d+\.\d+$').hasMatch(version) &&
+      isServiceVersionAtLeast(version, 1, 6, 1);
+
+  bool matchesNativeSession(String session, int? pid, {bool protection = false, bool strict = false}) =>
+      supportsNativeXrayTun && nativeXrayTun && running && strict == strictPrivacy &&
+      (protection ? hasWfpFilters && protectionVerified : !killSwitch && !strict) &&
+      coreType == 'xray' && session.isNotEmpty && nativeSession == session &&
+      pid != null && pid > 0 && pids.length == 1 && pids.single == pid;
 
   static bool isServiceVersionAtLeast(
     String version,
@@ -56,8 +80,13 @@ class TrosServiceStatus {
     return TrosServiceStatus(
       reachable: true,
       running: json['running'] as bool? ?? false,
+      nativeXrayTun: json['nativeXrayTun'] == true,
+      nativeSession: json['nativeSession']?.toString() ?? '',
+      runToken: json['runToken']?.toString() ?? '',
       elevated: json['elevated'] as bool? ?? false,
       killSwitch: json['killSwitch'] as bool? ?? false,
+      protectionVerified: json['protectionVerified'] == true,
+      strictPrivacy: json['strictPrivacy'] == true,
       killSwitchBackend: json['killSwitchBackend']?.toString() ?? '',
       killSwitchFilters: (json['killSwitchFilters'] as num?)?.toInt() ?? 0,
       coreType: json['coreType']?.toString() ?? '',
@@ -143,7 +172,7 @@ class TrosServiceInstallResult {
 /// Authenticated loopback HTTP/JSON IPC client for `tros-service.exe`.
 /// Reuses a persistent keep-alive `HttpClient` to minimize socket churn.
 class WindowsServiceClient {
-  static const expectedServiceVersion = '1.5.1';
+  static const expectedServiceVersion = '1.6.2';
 
   WindowsServiceClient({
     this.port = 20899,
@@ -185,21 +214,53 @@ class WindowsServiceClient {
     }
   }
 
+  Future<Map<String, dynamic>?> readNetworkMetrics(
+    int pid, (String, int)? peer, {required bool allowGateway, required String session}
+  ) async {
+    try {
+      final token = _readToken();
+      if (token.isEmpty) return null;
+      final req = await _http()
+          .postUrl(Uri.parse('http://127.0.0.1:$port/diagnostics/sample'))
+          .timeout(const Duration(seconds: 1));
+      req.followRedirects = false;
+      req.headers.set('X-Tros-Token', token);
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode({
+        'pid': pid, 'gateway': allowGateway, 'session': session,
+        if (peer != null) 'peer': peer.$1,
+        if (peer != null) 'port': peer.$2,
+      }));
+      final response = await req.close().timeout(const Duration(seconds: 2));
+      final body = await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 1));
+      if (response.statusCode != 200) return null;
+      return jsonDecode(body) as Map<String, dynamic>;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> _get(String path, {bool authenticated = true}) async {
+    const limit = Duration(seconds: 2);
+    final token = authenticated ? _readToken() : null;
+    if (token != null && token.isEmpty) return null;
+    final req = await _http().getUrl(Uri.parse('http://127.0.0.1:$port$path')).timeout(limit);
+    req.followRedirects = false;
+    if (token != null) req.headers.set('X-Tros-Token', token);
+    final resp = await req.close().timeout(limit);
+    if (resp.statusCode != HttpStatus.ok) {
+      await resp.drain<void>().timeout(limit);
+      return null;
+    }
+    final body = await resp.transform(utf8.decoder).join().timeout(limit);
+    return jsonDecode(body) as Map<String, dynamic>;
+  }
+
   Future<TrosServiceStatus> checkHealth() async {
     if (!Platform.isWindows) return const TrosServiceStatus();
     try {
-      final req = await _http()
-          .getUrl(Uri.parse('http://127.0.0.1:$port/health'))
-          .timeout(const Duration(seconds: 2));
-      final resp = await req.close().timeout(const Duration(seconds: 2));
-      if (resp.statusCode != 200) {
-        await resp.drain<void>().timeout(const Duration(seconds: 2));
-        return const TrosServiceStatus();
-      }
-      final body = await resp.transform(utf8.decoder).join()
-          .timeout(const Duration(seconds: 2));
-      final json = jsonDecode(body) as Map<String, dynamic>;
-      if (json['running'] is! bool || json['version'] is! String ||
+      final json = await _get('/health', authenticated: false);
+      if (json == null || json['running'] is! bool || json['version'] is! String ||
           json['elevated'] is! bool) {
         return const TrosServiceStatus();
       }
@@ -221,6 +282,10 @@ class WindowsServiceClient {
     String? preCoreDir,
     int preCoreReadyPort = 0,
     String? tunInterface,
+    String? nativeSession,
+    String? runToken,
+    bool strictPrivacy = false,
+    bool requireKillSwitch = false,
     String? awgTunnelName,
     String? awgConfigPath,
   }) async {
@@ -236,6 +301,10 @@ class WindowsServiceClient {
       'preCoreDir': ?preCoreDir,
       if (preCoreReadyPort > 0) 'preCoreReadyPort': preCoreReadyPort,
       'tunInterface': ?tunInterface,
+      'nativeSession': ?nativeSession,
+      'runToken': ?runToken,
+      if (strictPrivacy) 'strictPrivacy': true,
+      if (requireKillSwitch) 'requireKillSwitch': true,
       'awgTunnelName': ?awgTunnelName,
       'awgConfigPath': ?awgConfigPath,
     };
@@ -248,8 +317,16 @@ class WindowsServiceClient {
     return TrosServiceStatus.fromJson(json);
   }
 
-  Future<TrosServiceStatus> stopCore() async {
-    final json = await _post('/core/stop', const {});
+  Future<TrosServiceStatus> stopCore({String? runToken}) async {
+    final json = await _post('/core/stop', {'runToken': ?runToken});
+    return TrosServiceStatus.fromJson(json);
+  }
+
+  Future<TrosServiceStatus> stopNativeXray(String session, int? pid) async {
+    final json = await _post('/core/stop-native-xray', {
+      'nativeSession': session,
+      'pid': ?pid,
+    });
     return TrosServiceStatus.fromJson(json);
   }
 
@@ -280,66 +357,21 @@ class WindowsServiceClient {
   Future<TrosServiceStatus> setKillSwitch({
     required bool enabled,
     required bool allowLan,
-    required List<String> corePaths,
-    List<String> tunSubnets = const [],
-    String? tunInterface,
-    int? tunInterfaceLuid,
-    List<String> serverEndpoints = const [],
     List<String> bootstrapDns = const [],
   }) async {
     final json = await _post('/killswitch', {
       'enabled': enabled,
       'allowLan': allowLan,
-      'corePaths': corePaths,
-      if (tunSubnets.isNotEmpty) 'tunSubnets': tunSubnets,
-      if (tunInterface != null && tunInterface.isNotEmpty)
-        'tunInterface': tunInterface,
-      if (tunInterfaceLuid != null && tunInterfaceLuid > 0)
-        'tunInterfaceLuid': tunInterfaceLuid,
-      if (serverEndpoints.isNotEmpty) 'serverEndpoints': serverEndpoints,
       if (bootstrapDns.isNotEmpty) 'bootstrapDns': bootstrapDns,
     });
     return TrosServiceStatus.fromJson(json);
   }
 
-  Future<Map<String, dynamic>?> getKillSwitchStatus() async {
-    try {
-      final req = await _http()
-          .getUrl(Uri.parse('http://127.0.0.1:$port/killswitch/status'))
-          .timeout(const Duration(seconds: 2));
-      req.headers.set('X-Tros-Token', _readToken());
-      final resp = await req.close().timeout(const Duration(seconds: 2));
-      if (resp.statusCode != 200) {
-        await resp.drain<void>();
-        return null;
-      }
-      final body = await resp.transform(utf8.decoder).join();
-      final decoded = jsonDecode(body);
-      return decoded is Map<String, dynamic> ? decoded : null;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Future<List<ServiceLogRecord>> fetchLogsSince(int seq) async {
-    final poll = await pollLogsAndStatus(seq);
-    return poll.logs;
-  }
-
   /// Fetches incremental logs AND live service status (crash detection) in 1 request.
   Future<ServicePollResult> pollLogsAndStatus(int seq) async {
     try {
-      final req = await _http()
-          .getUrl(Uri.parse('http://127.0.0.1:$port/logs?since=$seq'))
-          .timeout(const Duration(seconds: 2));
-      req.headers.set('X-Tros-Token', _readToken());
-      final resp = await req.close().timeout(const Duration(seconds: 2));
-      if (resp.statusCode != 200) {
-        await resp.drain<void>();
-        return const ServicePollResult(logs: []);
-      }
-      final body = await resp.transform(utf8.decoder).join();
-      final map = jsonDecode(body) as Map<String, dynamic>;
+      final map = await _get('/logs?since=$seq');
+      if (map == null) return const ServicePollResult(logs: []);
       final list = map['logs'] as List<dynamic>? ?? const [];
       final logs = list
           .whereType<Map<String, dynamic>>()
@@ -357,17 +389,8 @@ class WindowsServiceClient {
 
   Future<AwgTransferCounter?> fetchAwgTransfer() async {
     try {
-      final req = await _http()
-          .getUrl(Uri.parse('http://127.0.0.1:$port/awg/transfer'))
-          .timeout(const Duration(seconds: 2));
-      req.headers.set('X-Tros-Token', _readToken());
-      final resp = await req.close().timeout(const Duration(seconds: 2));
-      if (resp.statusCode != 200) {
-        await resp.drain<void>();
-        return null;
-      }
-      final body = await resp.transform(utf8.decoder).join();
-      final map = jsonDecode(body) as Map<String, dynamic>;
+      final map = await _get('/awg/transfer');
+      if (map == null || map['unavailable'] == true) return null;
       return AwgTransferCounter(
         active: map['active'] as bool? ?? false,
         rxBytes: (map['rxBytes'] as num?)?.toInt() ?? 0,
@@ -383,7 +406,7 @@ class WindowsServiceClient {
     final image = WindowsRegistryFfi.readString(
       r'SYSTEM\CurrentControlSet\Services\TrosVpnService',
       'ImagePath',
-      machine: true,
+      root: WindowsRegistryFfi.hkeyLocalMachine,
     );
     if (image == null || !File(trustedPath).existsSync()) return false;
     return p.windows.equals(image.trim().replaceAll('"', ''), trustedPath);
@@ -445,6 +468,7 @@ class WindowsServiceClient {
     final req = await (client ?? _http())
         .postUrl(Uri.parse('http://127.0.0.1:$port$path'))
         .timeout(timeout);
+    req.followRedirects = false;
     req.headers.set('Content-Type', 'application/json');
     req.headers.set('X-Tros-Token', _readToken());
     req.write(jsonEncode(body));

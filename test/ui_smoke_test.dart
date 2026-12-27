@@ -121,6 +121,26 @@ class _FakeTrosController extends TrosController {
   }
 }
 
+class _NativeXrayUiController extends _FakeTrosController {
+  @override
+  TrosAppState build() => super.build().copyWith(
+    settings: const AppSettings(
+      connectionMode: ConnectionMode.tun,
+      routingMode: RoutingMode.global,
+      dnsMode: DnsMode.remote,
+      autoSelectManualOverride: true,
+    ),
+    runtime: VpnRuntimeState(
+      phase: VpnPhase.connected,
+      activeMode: ConnectionMode.tun,
+      activeProfileId: 'p1',
+      activeCore: VpnCoreType.xray,
+      nativeXrayTun: true,
+      connectedAt: DateTime.now(),
+    ),
+  );
+}
+
 class _EmptyTrosController extends TrosController {
   @override
   TrosAppState build() => const TrosAppState(initialized: true);
@@ -152,7 +172,13 @@ class _DelayedConnectController extends _FakeTrosController {
 class _KillSwitchBlockedController extends TrosController {
   void confirmFilters() {
     state = state.copyWith(
-      serviceStatus: const TrosServiceStatus(reachable: true, killSwitch: true),
+      serviceStatus: const TrosServiceStatus(
+        reachable: true,
+        elevated: true,
+        killSwitch: true,
+        killSwitchBackend: 'wfp',
+        killSwitchFilters: 10,
+      ),
     );
   }
 
@@ -1371,6 +1397,90 @@ void main() {
       expect(directBadge.subtle, isTrue);
     },
   );
+
+  testWidgets('Routing offers three modes and never weakens an active tunnel', (tester) async {
+    tester.view.physicalSize = const Size(1020, 760);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(ProviderScope(
+      overrides: [trosProvider.overrideWith(_NativeXrayUiController.new)],
+      child: MaterialApp(
+        theme: TrosTheme.build(TrosThemePreference.inkBlack),
+        home: const Scaffold(body: SettingsScreen()),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final routing = find.text('Маршрутизация');
+    await tester.ensureVisible(routing);
+    await tester.tap(routing);
+    await tester.pumpAndSettle();
+    final current = find.text('Весь трафик');
+    await tester.ensureVisible(current);
+    await tester.tap(current);
+    await tester.pumpAndSettle();
+    expect(find.text('По правилам'), findsOneWidget);
+    expect(find.byType(PopupMenuItem<RoutingMode>), findsNWidgets(3));
+    await tester.tap(find.text('Строгая приватность'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Отключите туннель'), findsOneWidget);
+    expect(current, findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Xray TUN setting applies to the next session and explains Auto', (tester) async {
+    tester.view.physicalSize = const Size(1020, 760);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(ProviderScope(
+      overrides: [trosProvider.overrideWith(_NativeXrayUiController.new)],
+      child: MaterialApp(
+        theme: TrosTheme.build(TrosThemePreference.inkBlack),
+        home: const Scaffold(body: SettingsScreen()),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final engine = find.text('Движок и ядра');
+    await tester.ensureVisible(engine);
+    await tester.tap(engine);
+    await tester.pumpAndSettle();
+    final control = find.byType(MonoSegmentedControl<XrayTunMode>);
+    final container = ProviderScope.containerOf(tester.element(control));
+    expect(container.read(trosProvider).settings.xrayTunMode, XrayTunMode.compatible);
+    for (final (label, mode) in [
+      ('Авто', XrayTunMode.auto),
+      ('Прямой', XrayTunMode.native),
+      ('Совместимый', XrayTunMode.compatible),
+    ]) {
+      await tester.tap(find.descendant(of: control, matching: find.text(label)));
+      await tester.pumpAndSettle();
+      expect(container.read(trosProvider).settings.xrayTunMode, mode);
+      expect(container.read(trosProvider).runtime.nativeXrayTun, isTrue);
+      expect(find.text('Изменения вступят в силу при следующем подключении.'), findsOneWidget);
+      if (mode == XrayTunMode.auto) {
+        expect(find.textContaining('Совместимый ·'), findsOneWidget);
+      }
+      expect(tester.takeException(), isNull);
+    }
+  }, skip: !Platform.isWindows);
+
+  testWidgets('inspector uses the active native session after a settings change', (tester) async {
+    tester.view.physicalSize = const Size(1020, 760);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(ProviderScope(
+      overrides: [trosProvider.overrideWith(_NativeXrayUiController.new)],
+      child: MaterialApp(
+        theme: TrosTheme.build(TrosThemePreference.paperWhite),
+        home: const TrosShell(),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.tap(find.text('TUN'));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('Xray Native'), findsOneWidget);
+    expect(find.text('sing-box → Xray'), findsNothing);
+    expect(tester.takeException(), isNull);
+  }, skip: !Platform.isWindows);
 
   testWidgets(
     'P3.3: SettingsScreen syncs TUN local proxy switches, guards Kill Switch mode, and confirms X25519 regen',

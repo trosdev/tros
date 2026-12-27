@@ -10,7 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,13 +70,14 @@ var (
 // KillSwitchConfig captures all parameters used to construct the native WFP
 // Kill Switch policy. New fields are optional for backward compatibility.
 type KillSwitchConfig struct {
-	AllowLan         bool
-	CorePaths        []string
-	TunSubnets       []string // accepted for backward compatibility; WFP binds by adapter NET_LUID
-	TunInterface     string
-	TunInterfaceLuid uint64
-	ServerEndpoints  []string
-	BootstrapDns     []string
+	StrictServer *ksEndpoint // only the native Xray process may dial this IPv4 TCP endpoint
+	AllowLan     bool
+	CorePaths    []string
+
+	TunInterface string
+
+	ServerEndpoints []string
+	BootstrapDns    []string
 }
 
 // KillSwitchStatus is returned by GET /killswitch/status and surfaced in ManagerStatus.
@@ -107,7 +108,9 @@ type resolvedKillSwitchPlan struct {
 	AllowLan      bool
 	TunInterfaces []string
 	TunLuids      []uint64
-	AllowedApps   []string // trusted cores + tros-service.exe
+	AllowedApps   []string // validated launch paths, never discovery results
+	ServicePath   string
+	StrictServer  *ksEndpoint
 	Endpoints     []ksEndpoint
 }
 
@@ -128,11 +131,10 @@ type KillSwitch struct {
 	enabled   bool
 	session   wfpHandle
 	filterIDs []uint64
-	lastCfg   KillSwitchConfig
-	status    KillSwitchStatus
+
+	status KillSwitchStatus
 
 	// Optional test hooks (nil in production).
-	discoverCoresFn func() []string
 	serviceExeFn    func() string
 	resolveHostFn   func(ctx context.Context, host string, dnsServers []string) ([]net.IP, error)
 	legacyStatePath string
@@ -209,9 +211,13 @@ func (k *KillSwitch) RecoverIfDirty(logFn func(string)) {
 // Enable atomically installs (or refreshes in-place with zero leak gap) the
 // native WFP Kill Switch policy inside a single WFP transaction.
 func (k *KillSwitch) Enable(cfg KillSwitchConfig, logFn func(string)) error {
-	// Resolve hostnames and discover trusted binaries BEFORE acquiring k.mu so
+	// Resolve hostnames and validate the approved paths BEFORE acquiring k.mu so
 	// brief DNS lookups never block /health or /status.
 	plan := k.buildPlan(cfg)
+	if cfg.StrictServer != nil && (len(plan.AllowedApps) != 1 || cfg.AllowLan ||
+		len(plan.Endpoints) != 0 || cfg.StrictServer.IP.To4() == nil || cfg.StrictServer.Port == 0) {
+		return fmt.Errorf("invalid strict WFP scope")
+	}
 	specs := buildWfpFilterSpecs(plan)
 
 	k.mu.Lock()
@@ -225,7 +231,7 @@ func (k *KillSwitch) Enable(cfg KillSwitchConfig, logFn func(string)) error {
 		if err == nil {
 			k.filterIDs = newIDs
 			k.enabled = true
-			k.lastCfg = cloneKillSwitchConfig(cfg)
+
 			k.status = makeKillSwitchStatus(true, len(newIDs), plan)
 			if logFn != nil {
 				logFn(formatKillSwitchEnabledLog(len(newIDs), plan, true))
@@ -237,7 +243,12 @@ func (k *KillSwitch) Enable(cfg KillSwitchConfig, logFn func(string)) error {
 		if txOpened {
 			return err
 		}
-		// BeginTx itself failed: session handle is stale (e.g., BFE restarted).
+		// A busy transaction is not evidence that BFE dropped the session.
+		// Never close a live session on a transient BeginTx failure.
+		if _, listErr := backend.ListProviderFilterIDs(k.session, trosWfpProviderKey, trosWfpRecoveryLayers, true); listErr == nil {
+			return err
+		}
+		// An invalid handle after a BFE restart needs a new session.
 		// Close stale handle and transparently re-open a fresh dynamic session.
 		_ = backend.CloseSession(k.session)
 		k.session = 0
@@ -264,7 +275,7 @@ func (k *KillSwitch) Enable(cfg KillSwitchConfig, logFn func(string)) error {
 	k.session = sess
 	k.filterIDs = ids
 	k.enabled = true
-	k.lastCfg = cloneKillSwitchConfig(cfg)
+
 	k.status = makeKillSwitchStatus(true, len(ids), plan)
 
 	// Clean up any legacy v1.4.0 netsh marker if present.
@@ -276,30 +287,30 @@ func (k *KillSwitch) Enable(cfg KillSwitchConfig, logFn func(string)) error {
 	return nil
 }
 
-// RefreshRuntime atomically updates the active WFP Kill Switch (when enabled)
-// with a newly created TUN/AmneziaWG interface or server endpoints without
-// interrupting traffic protection. No-op when Kill Switch is disabled.
-func (k *KillSwitch) RefreshRuntime(tunInterface string, extraEndpoints []string, logFn func(string)) {
+// Verify the installed IDs against BFE, not just the cached enabled flag.
+func (k *KillSwitch) verified(tun string) bool {
 	k.mu.Lock()
-	if !k.enabled {
-		k.mu.Unlock()
-		return
+	defer k.mu.Unlock()
+	if !k.enabled || k.session == 0 || len(k.filterIDs) == 0 {
+		return false
 	}
-	cfg := cloneKillSwitchConfig(k.lastCfg)
-	k.mu.Unlock()
-
-	if tunInterface = strings.TrimSpace(tunInterface); tunInterface != "" {
-		cfg.TunInterface = tunInterface
+	backend := k.effectiveBackend()
+	if tun != "" {
+		id, err := backend.ResolveInterfaceLuid(tun)
+		if err != nil || id == 0 || len(k.status.TunLuids) != 1 || k.status.TunLuids[0] != id {
+			return false
+		}
 	}
-	if len(extraEndpoints) > 0 {
-		merged := make([]string, 0, len(cfg.ServerEndpoints)+len(extraEndpoints))
-		merged = append(merged, cfg.ServerEndpoints...)
-		merged = append(merged, extraEndpoints...)
-		cfg.ServerEndpoints = merged
+	ids, err := backend.ListProviderFilterIDs(k.session, trosWfpProviderKey, trosWfpRecoveryLayers, false)
+	if err != nil || len(ids) != len(k.filterIDs) {
+		return false
 	}
-	if err := k.Enable(cfg, logFn); err != nil && logFn != nil {
-		logFn("Предупреждение обновления WFP Kill Switch: " + err.Error())
+	for _, id := range k.filterIDs {
+		if !slices.Contains(ids, id) {
+			return false
+		}
 	}
+	return true
 }
 
 // Disable atomically removes all tros WFP filters, sublayer, and provider,
@@ -317,7 +328,7 @@ func (k *KillSwitch) Disable(logFn func(string)) {
 			for _, id := range k.filterIDs {
 				_ = backend.DeleteFilterByID(k.session, id)
 			}
-			if extra, listErr := backend.ListProviderFilterIDs(k.session, trosWfpProviderKey, trosWfpRecoveryLayers); listErr == nil {
+			if extra, listErr := backend.ListProviderFilterIDs(k.session, trosWfpProviderKey, trosWfpRecoveryLayers, true); listErr == nil {
 				for _, id := range extra {
 					_ = backend.DeleteFilterByID(k.session, id)
 				}
@@ -432,7 +443,7 @@ func (k *KillSwitch) cleanupOrphanWfpObjectsLocked(backend wfpBackend) (int, err
 	}
 	defer backend.CloseSession(sess)
 
-	ids, listErr := backend.ListProviderFilterIDs(sess, trosWfpProviderKey, trosWfpRecoveryLayers)
+	ids, listErr := backend.ListProviderFilterIDs(sess, trosWfpProviderKey, trosWfpRecoveryLayers, true)
 	if listErr != nil {
 		return 0, listErr
 	}
@@ -462,51 +473,18 @@ func (k *KillSwitch) cleanupOrphanWfpObjectsLocked(backend wfpBackend) (int, err
 func (k *KillSwitch) buildPlan(cfg KillSwitchConfig) resolvedKillSwitchPlan {
 	backend := k.effectiveBackend()
 
-	// 1. Resolve TUN / WinTUN / AmneziaWG adapter NET_LUIDs.
-	aliasCandidates := make([]string, 0, 4)
-	seenAlias := make(map[string]bool)
-	addAlias := func(a string) {
-		a = strings.TrimSpace(a)
-		if a == "" || !validTunnelNameRe.MatchString(a) {
-			return
-		}
-		low := strings.ToLower(a)
-		if !seenAlias[low] {
-			seenAlias[low] = true
-			aliasCandidates = append(aliasCandidates, a)
-		}
-	}
-	addAlias(cfg.TunInterface)
-	addAlias(defaultTunInterfaceName) // "tros-tun"
-	addAlias("tros_awg")              // default AmneziaWG tunnel alias
-
-	tunLuids := make([]uint64, 0, 4)
-	tunNames := make([]string, 0, 4)
-	seenLuid := make(map[uint64]bool)
-
-	if cfg.TunInterfaceLuid != 0 {
-		seenLuid[cfg.TunInterfaceLuid] = true
-		tunLuids = append(tunLuids, cfg.TunInterfaceLuid)
-	}
-	for _, alias := range aliasCandidates {
+	// Only the interface validated and owned by this launch may be allowed.
+	var tunNames []string
+	var tunLuids []uint64
+	if alias := strings.TrimSpace(cfg.TunInterface); validTunnelNameRe.MatchString(alias) && alias != "" {
 		if luid, err := backend.ResolveInterfaceLuid(alias); err == nil && luid != 0 {
-			if !seenLuid[luid] {
-				seenLuid[luid] = true
-				tunLuids = append(tunLuids, luid)
-				tunNames = append(tunNames, alias)
-			}
+			tunNames = []string{alias}
+			tunLuids = []uint64{luid}
 		}
 	}
 
-	// 2. Collect trusted core executables (auto-discovered + request paths) + tros-service.exe.
-	rawCorePaths := make([]string, 0, len(cfg.CorePaths)+8)
-	rawCorePaths = append(rawCorePaths, cfg.CorePaths...)
-	if k.discoverCoresFn != nil {
-		rawCorePaths = append(rawCorePaths, k.discoverCoresFn()...)
-	} else {
-		rawCorePaths = append(rawCorePaths, discoverTrustedCoreBinaries()...)
-	}
-	safeCores := sanitizeKillSwitchPaths(rawCorePaths)
+	// 2. Only the manager supplies the active, already validated launch paths.
+	safeCores := sanitizeKillSwitchPaths(cfg.CorePaths)
 	if len(safeCores) > maxKillSwitchCorePaths {
 		safeCores = safeCores[:maxKillSwitchCorePaths]
 	}
@@ -533,7 +511,9 @@ func (k *KillSwitch) buildPlan(cfg KillSwitchConfig) resolvedKillSwitchPlan {
 		}
 		svcExe = filepath.Clean(exe)
 	}
-	addApp(svcExe)
+	if cfg.StrictServer != nil {
+		svcExe = ""
+	}
 	for _, corePath := range safeCores {
 		addApp(corePath)
 	}
@@ -547,10 +527,12 @@ func (k *KillSwitch) buildPlan(cfg KillSwitchConfig) resolvedKillSwitchPlan {
 	endpoints := sanitizeServerEndpoints(cfg.ServerEndpoints, dnsServers, resolver)
 
 	return resolvedKillSwitchPlan{
+		StrictServer:  cfg.StrictServer,
 		AllowLan:      cfg.AllowLan,
 		TunInterfaces: tunNames,
 		TunLuids:      tunLuids,
 		AllowedApps:   allowedApps,
+		ServicePath:   svcExe,
 		Endpoints:     endpoints,
 	}
 }
@@ -670,10 +652,49 @@ func buildWfpFilterSpecs(plan resolvedKillSwitchPlan) []wfpFilterSpec {
 		})
 	}
 
-	// 4. Weight 12 — Trusted routing engines (C:\ProgramData\tros\cores) & tros-service.exe
-	// via FWPM_CONDITION_ALE_APP_ID so cores can resolve IP-bootstrap DNS & connect to servers.
+	// The service needs HTTPS for approved installs and DNS to bootstrap
+	// WireGuard endpoints. Strict sessions have neither exception.
+	if plan.ServicePath != "" && plan.StrictServer == nil {
+		for _, outbound := range []struct {
+			proto uint8
+			port  uint16
+		}{{ipProtoTCP, 443}, {ipProtoUDP, 53}, {ipProtoTCP, 53}} {
+			for _, layer := range trosWfpRecoveryLayers {
+				if layer != fwpmLayerAleAuthConnectV4 && layer != fwpmLayerAleAuthConnectV6 {
+					continue
+				}
+				addSpec(wfpFilterSpec{
+					Name:        fmt.Sprintf("tros-ks-service-%d-%d", outbound.proto, outbound.port),
+					Description: "Service setup and bootstrap", Layer: layer, Weight: wfpWeightAppID, Action: fwpActionPermit,
+					Conditions: []wfpConditionSpec{
+						{Kind: wfpCondAppPath, AppPath: plan.ServicePath},
+						{Kind: wfpCondProtocol, Proto: outbound.proto},
+						{Kind: wfpCondRemotePort, Port: outbound.port},
+					},
+				})
+			}
+		}
+	}
+	// 4. Only the binaries belonging to this launch.
 	for idx, appPath := range plan.AllowedApps {
 		base := filepath.Base(appPath)
+		if ep := plan.StrictServer; ep != nil {
+			mask, err := ipToV4HostMask(ep.IP.To4())
+			if err != nil || ep.Port == 0 {
+				continue
+			}
+			addSpec(wfpFilterSpec{
+				Name: "tros-ks-xray-server", Description: "Xray transport to selected server only",
+				Layer: fwpmLayerAleAuthConnectV4, Weight: wfpWeightAppID, Action: fwpActionPermit,
+				Conditions: []wfpConditionSpec{
+					{Kind: wfpCondAppPath, AppPath: appPath},
+					{Kind: wfpCondProtocol, Proto: ipProtoTCP},
+					{Kind: wfpCondRemoteV4, V4: mask},
+					{Kind: wfpCondRemotePort, Port: ep.Port},
+				},
+			})
+			continue
+		}
 		addSpec(wfpFilterSpec{
 			Name:        fmt.Sprintf("tros-ks-permit-app-v4-%d", idx),
 			Description: "Permit IPv4 for trusted routing engine: " + base,
@@ -709,9 +730,11 @@ func buildWfpFilterSpecs(plan resolvedKillSwitchPlan) []wfpFilterSpec {
 			conds := []wfpConditionSpec{
 				{Kind: wfpCondRemoteV4, V4: v4},
 			}
-			if ep.Port > 0 {
-				conds = append(conds, wfpConditionSpec{Kind: wfpCondRemotePort, Port: ep.Port})
+			if ep.Port == 0 {
+				continue
 			}
+			conds = append(conds, wfpConditionSpec{Kind: wfpCondRemotePort, Port: ep.Port},
+				wfpConditionSpec{Kind: wfpCondProtocol, Proto: ipProtoUDP})
 			addSpec(wfpFilterSpec{
 				Name:        fmt.Sprintf("tros-ks-permit-endpoint-v4-%d", idx),
 				Description: "Permit remote server endpoint IPv4",
@@ -729,9 +752,11 @@ func buildWfpFilterSpecs(plan resolvedKillSwitchPlan) []wfpFilterSpec {
 			conds := []wfpConditionSpec{
 				{Kind: wfpCondRemoteV6, V6: v6},
 			}
-			if ep.Port > 0 {
-				conds = append(conds, wfpConditionSpec{Kind: wfpCondRemotePort, Port: ep.Port})
+			if ep.Port == 0 {
+				continue
 			}
+			conds = append(conds, wfpConditionSpec{Kind: wfpCondRemotePort, Port: ep.Port},
+				wfpConditionSpec{Kind: wfpCondProtocol, Proto: ipProtoUDP})
 			addSpec(wfpFilterSpec{
 				Name:        fmt.Sprintf("tros-ks-permit-endpoint-v6-%d", idx),
 				Description: "Permit remote server endpoint IPv6",
@@ -803,49 +828,6 @@ func buildWfpFilterSpecs(plan resolvedKillSwitchPlan) []wfpFilterSpec {
 	})
 
 	return specs
-}
-
-// ---- Trusted binary discovery, endpoint sanitization & bootstrap DNS resolution ----
-
-func discoverTrustedCoreBinaries() []string {
-	dirs := []string{trustedCoresDir()}
-	for _, envName := range []string{"ProgramFiles", "ProgramFiles(x86)"} {
-		if pf := os.Getenv(envName); pf != "" {
-			dirs = append(dirs,
-				filepath.Join(pf, "tros", "cores"),
-				filepath.Join(pf, "AmneziaWG"),
-			)
-		}
-	}
-	if exe, err := os.Executable(); err == nil {
-		if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil {
-			exe = resolved
-		}
-		exeDir := filepath.Clean(filepath.Dir(exe))
-		if !isUserProfileAppDataPath(strings.ToLower(exeDir)) {
-			dirs = append(dirs, exeDir)
-		}
-	}
-
-	var candidates []string
-	seen := make(map[string]bool)
-	for _, dir := range dirs {
-		for _, binMap := range allowedBinariesByCore {
-			for binName := range binMap {
-				full := filepath.Join(dir, binName)
-				low := strings.ToLower(full)
-				if seen[low] {
-					continue
-				}
-				if info, err := os.Stat(full); err == nil && !info.IsDir() {
-					seen[low] = true
-					candidates = append(candidates, full)
-				}
-			}
-		}
-	}
-	sort.Strings(candidates)
-	return candidates
 }
 
 func sanitizeBootstrapDnsIPs(raw []string) []string {
@@ -1093,18 +1075,6 @@ func runNetsh(args ...string) error {
 }
 
 // ---- Helpers ----
-
-func cloneKillSwitchConfig(cfg KillSwitchConfig) KillSwitchConfig {
-	return KillSwitchConfig{
-		AllowLan:         cfg.AllowLan,
-		CorePaths:        append([]string(nil), cfg.CorePaths...),
-		TunSubnets:       append([]string(nil), cfg.TunSubnets...),
-		TunInterface:     cfg.TunInterface,
-		TunInterfaceLuid: cfg.TunInterfaceLuid,
-		ServerEndpoints:  append([]string(nil), cfg.ServerEndpoints...),
-		BootstrapDns:     append([]string(nil), cfg.BootstrapDns...),
-	}
-}
 
 func makeKillSwitchStatus(enabled bool, filterCount int, plan resolvedKillSwitchPlan) KillSwitchStatus {
 	eps := make([]string, 0, len(plan.Endpoints))

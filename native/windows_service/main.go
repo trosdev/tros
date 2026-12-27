@@ -30,14 +30,14 @@ const (
 	ServiceName        = "TrosVpnService"
 	ServiceDisplayName = "tros Traffic Routing Service"
 	ServiceDescription = "Manages routing engines, network tunnels and Kill Switch filters for the tros network client on Windows."
-	ServiceVersion     = "1.5.1"
+	ServiceVersion     = "1.6.2"
 	DefaultPort        = 20899
 )
 
 var (
-	kernel32ServiceDLL  = windows.NewLazySystemDLL("kernel32.dll")
-	procGetConsoleWnd   = kernel32ServiceDLL.NewProc("GetConsoleWindow")
-	procAllocConsole    = kernel32ServiceDLL.NewProc("AllocConsole")
+	kernel32ServiceDLL = windows.NewLazySystemDLL("kernel32.dll")
+	procGetConsoleWnd  = kernel32ServiceDLL.NewProc("GetConsoleWindow")
+	procAllocConsole   = kernel32ServiceDLL.NewProc("AllocConsole")
 )
 
 // ensureServiceConsole allocates a hidden Session 0 console when running as a
@@ -51,30 +51,9 @@ func ensureServiceConsole() {
 }
 
 type killSwitchRequest struct {
-	Enabled          bool     `json:"enabled"`
-	AllowLan         bool     `json:"allowLan"`
-	CorePaths        []string `json:"corePaths,omitempty"`
-	TunSubnets       []string `json:"tunSubnets,omitempty"`
-	TunInterface     string   `json:"tunInterface,omitempty"`
-	TunInterfaceLuid uint64   `json:"tunInterfaceLuid,omitempty"`
-	ServerEndpoints  []string `json:"serverEndpoints,omitempty"`
-	BootstrapDns     []string `json:"bootstrapDns,omitempty"`
-}
-
-func (r killSwitchRequest) toConfig(activeTun string) KillSwitchConfig {
-	tunIface := strings.TrimSpace(r.TunInterface)
-	if tunIface == "" {
-		tunIface = strings.TrimSpace(activeTun)
-	}
-	return KillSwitchConfig{
-		AllowLan:         r.AllowLan,
-		CorePaths:        r.CorePaths,
-		TunSubnets:       r.TunSubnets,
-		TunInterface:     tunIface,
-		TunInterfaceLuid: r.TunInterfaceLuid,
-		ServerEndpoints:  r.ServerEndpoints,
-		BootstrapDns:     r.BootstrapDns,
-	}
+	Enabled      bool     `json:"enabled"`
+	AllowLan     bool     `json:"allowLan"`
+	BootstrapDns []string `json:"bootstrapDns,omitempty"`
 }
 
 func defaultTokenPath() string {
@@ -111,6 +90,8 @@ func buildMux(manager *CoreManager, ks *KillSwitch, installer *CoreInstaller, to
 		}
 	}
 
+	diagnostics := new(diagnosticSampler)
+	mux.HandleFunc("POST /diagnostics/sample", requireAuth(diagnostics.handler(manager)))
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, manager.Status())
 	})
@@ -131,11 +112,39 @@ func buildMux(manager *CoreManager, ks *KillSwitch, installer *CoreInstaller, to
 			writeJSON(w, code, map[string]string{"error": err.Error()})
 			return
 		}
+		if r.Context().Err() != nil {
+			if req.nativeXray() {
+				manager.stopNativeXray(req.NativeSession, 0)
+			} else if req.RunToken != "" {
+				manager.stopRun(req.RunToken)
+			}
+			return
+		}
 		writeJSON(w, http.StatusOK, st)
 	}))
 
+	mux.HandleFunc("POST /core/stop-native-xray", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Session string `json:"nativeSession"`
+			PID     int    `json:"pid"`
+		}
+		if json.NewDecoder(r.Body).Decode(&req) != nil || !nativeSessionID.MatchString(req.Session) || req.PID < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid native session"})
+			return
+		}
+		writeJSON(w, http.StatusOK, manager.stopNativeXray(req.Session, req.PID))
+	}))
+
 	mux.HandleFunc("POST /core/stop", requireAuth(func(w http.ResponseWriter, r *http.Request) {
-		manager.Stop()
+		var req struct {
+			RunToken string `json:"runToken"`
+		}
+		if r.ContentLength != 0 && json.NewDecoder(r.Body).Decode(&req) != nil ||
+			req.RunToken != "" && !nativeSessionID.MatchString(req.RunToken) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid stop request"})
+			return
+		}
+		manager.stopRun(req.RunToken)
 		writeJSON(w, http.StatusOK, manager.Status())
 	}))
 
@@ -171,15 +180,15 @@ func buildMux(manager *CoreManager, ks *KillSwitch, installer *CoreInstaller, to
 			return
 		}
 		if req.Enabled {
-			if err := ks.Enable(
-				req.toConfig(manager.ActiveTunInterface()),
-				func(m string) { manager.AddLog("KILLSWITCH", m) },
-			); err != nil {
+			if err := manager.applyKillSwitch(req, true); err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 				return
 			}
 		} else {
-			ks.Disable(func(m string) { manager.AddLog("KILLSWITCH", m) })
+			if err := manager.applyKillSwitch(req, false); err != nil {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, manager.Status())
 	}))
@@ -192,10 +201,7 @@ func buildMux(manager *CoreManager, ks *KillSwitch, installer *CoreInstaller, to
 				return
 			}
 		}
-		if err := ks.Enable(
-			req.toConfig(manager.ActiveTunInterface()),
-			func(m string) { manager.AddLog("KILLSWITCH", m) },
-		); err != nil {
+		if err := manager.applyKillSwitch(req, true); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
@@ -203,7 +209,10 @@ func buildMux(manager *CoreManager, ks *KillSwitch, installer *CoreInstaller, to
 	}))
 
 	mux.HandleFunc("POST /killswitch/disable", requireAuth(func(w http.ResponseWriter, r *http.Request) {
-		ks.Disable(func(m string) { manager.AddLog("KILLSWITCH", m) })
+		if err := manager.applyKillSwitch(killSwitchRequest{}, false); err != nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusOK, manager.Status())
 	}))
 
@@ -217,10 +226,8 @@ func buildMux(manager *CoreManager, ks *KillSwitch, installer *CoreInstaller, to
 
 	mux.HandleFunc("GET /logs", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"logs":   manager.LogsSince(since),
-			"status": manager.Status(),
-		})
+		logs, status := manager.poll(since)
+		writeJSON(w, http.StatusOK, map[string]any{"logs": logs, "status": status})
 	}))
 
 	return mux

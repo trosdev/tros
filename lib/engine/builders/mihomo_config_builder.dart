@@ -18,15 +18,7 @@ import '../contracts/core_adapter.dart';
 class MihomoConfigBuilder implements CoreConfigBuilder {
   const MihomoConfigBuilder();
 
-  static const _basicAdDomains = [
-    'doubleclick.net',
-    'googlesyndication.com',
-    'googleadservices.com',
-    'adservice.google.com',
-    'mc.yandex.ru',
-    'an.yandex.ru',
-    'ads.vk.com',
-  ];
+  static const _basicAdDomains = BuiltInRuleKeys.basicAdDomains;
 
   @override
   VpnCoreType get coreType => VpnCoreType.mihomo;
@@ -43,6 +35,9 @@ class MihomoConfigBuilder implements CoreConfigBuilder {
     AutoSelectPool? autoSelectPool,
     String? outboundBindInterface,
   }) {
+    if (settings.strictPrivacy) throw UnsupportedError('Strict privacy requires native Xray TUN');
+    rules = settings.effectiveRulesForCore(rules);
+    settings = settings.effectiveForCore;
     if (profile.protocol == VpnProtocol.raw && profile.rawConfig != null) {
       return ConfigBuildResult(
         coreType: VpnCoreType.mihomo,
@@ -195,13 +190,13 @@ class MihomoConfigBuilder implements CoreConfigBuilder {
         if (clean.isNotEmpty) nsPolicy['+.$clean'] = directDnsDirectVal;
       }
     }
-    if (!settings.killSwitch) {
+    if (!settings.killSwitch && settings.routingMode == RoutingMode.rule) {
       for (final d in DnsConfigCatalog.fakeIpSystemBypassSuffixes) {
         nsPolicy['+.$d'] = directDnsDirectVal;
       }
     }
 
-    if (settings.routingMode == RoutingMode.rule) {
+    if (settings.routingMode != RoutingMode.direct) {
       if (defaultDirect) {
         if (settings.siteSplitMode == SplitTunnelMode.include) {
           for (final d in siteDomains) {
@@ -472,14 +467,18 @@ class MihomoConfigBuilder implements CoreConfigBuilder {
       buf.writeln('    type: select');
       buf.writeln('    proxies:');
       buf.writeln('      - $topTarget');
-      buf.writeln('      - DIRECT');
+      if (settings.routingMode == RoutingMode.rule && !settings.killSwitch) {
+        buf.writeln('      - DIRECT');
+      }
     } else {
       final effectiveNodeName = exitHop != null ? 'tros-exit' : 'tros-node';
       buf.writeln('  - name: PROXY');
       buf.writeln('    type: select');
       buf.writeln('    proxies:');
       buf.writeln('      - $effectiveNodeName');
-      buf.writeln('      - DIRECT');
+      if (settings.routingMode == RoutingMode.rule && !settings.killSwitch) {
+        buf.writeln('      - DIRECT');
+      }
     }
     buf.writeln();
 
@@ -490,8 +489,10 @@ class MihomoConfigBuilder implements CoreConfigBuilder {
     buf.writeln('rules:');
     if (needsProcessMatch) {
       buf.writeln('  - PROCESS-NAME,mihomo.exe,DIRECT');
-      buf.writeln('  - PROCESS-NAME,sing-box.exe,DIRECT');
-      buf.writeln('  - PROCESS-NAME,xray.exe,DIRECT');
+      if (settings.routingMode == RoutingMode.rule && !settings.killSwitch) {
+        buf.writeln('  - PROCESS-NAME,sing-box.exe,DIRECT');
+        buf.writeln('  - PROCESS-NAME,xray.exe,DIRECT');
+      }
       buf.writeln('  - PROCESS-NAME,tros-service.exe,DIRECT');
     }
 
@@ -499,7 +500,7 @@ class MihomoConfigBuilder implements CoreConfigBuilder {
       buf.writeln('  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT');
     }
 
-    if (!settings.killSwitch) {
+    if (!settings.killSwitch && settings.routingMode == RoutingMode.rule) {
       buf.writeln('  - AND,((NETWORK,UDP),(DST-PORT,123)),DIRECT');
       for (final d in DnsConfigCatalog.fakeIpSystemBypassSuffixes) {
         final clean = _cleanRuleToken(d);
@@ -557,7 +558,7 @@ class MihomoConfigBuilder implements CoreConfigBuilder {
       writeLanRules();
     }
 
-    if (settings.routingMode == RoutingMode.rule) {
+    if (settings.routingMode != RoutingMode.direct) {
       if (!hasAdsInList && settings.blockAds) {
         for (final ad in _basicAdDomains) {
           buf.writeln('  - DOMAIN-SUFFIX,$ad,REJECT');
@@ -628,10 +629,6 @@ class MihomoConfigBuilder implements CoreConfigBuilder {
         buf.writeln('  - DOMAIN-SUFFIX,su,DIRECT');
         buf.writeln('  - DOMAIN-SUFFIX,xn--p1ai,DIRECT');
       }
-    } else if (settings.routingMode == RoutingMode.global &&
-        hasLanInList &&
-        lanBypassOn) {
-      writeLanRules();
     }
 
     final finalTarget = defaultDirect ? 'DIRECT' : 'PROXY';

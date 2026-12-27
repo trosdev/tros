@@ -326,7 +326,7 @@ class RoutingRulesCodec {
       }
 
       final procs = strList(item['process_name'])
-          .map(RoutingRule.normalizeProcessName)
+          .map(RoutingRule.processBasename)
           .where((e) => e.isNotEmpty)
           .toList();
       if (procs.isNotEmpty) {

@@ -23,6 +23,11 @@ class SingBoxTunPreCoreBuilder {
     required int preCoreControlPort,
     String? clashApiSecret,
   }) {
+    if (settings.strictPrivacy) {
+      throw UnsupportedError('Strict privacy requires native Xray TUN');
+    }
+    rules = settings.effectiveRulesForCore(rules);
+    settings = settings.effectiveForCore;
     final useFakeIp = settings.dnsMode == DnsMode.fakeIp;
 
     final dns = SingBoxSharedBuilder.buildDnsBlock(

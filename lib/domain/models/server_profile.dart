@@ -1,6 +1,3 @@
-import 'app_settings.dart';
-import 'chain_config.dart';
-import 'core_selection_engine.dart';
 import 'vpn_core_type.dart';
 import 'vpn_protocol.dart';
 
@@ -156,36 +153,6 @@ class ServerProfile {
   bool get hasDetourChain {
     final raw = extraParams['detourChain'];
     return raw is List && raw.isNotEmpty;
-  }
-
-  VpnCoreType resolveCore(
-    VpnCoreType globalCore, {
-    bool tlsFragmentEnabled = false,
-  }) {
-    return CoreCapabilities.resolve(
-      protocol: protocol,
-      transport: transport,
-      security: security,
-      globalPreferredCore: globalCore,
-      rawCoreType: rawCoreType,
-      preferXrayForTlsFragment: tlsFragmentEnabled,
-    );
-  }
-
-  /// Full deterministic context-aware resolution via [CoreSelectionEngine].
-  CoreResolution resolveCoreWith({
-    required AppSettings settings,
-    ChainContext? chain,
-    Set<VpnCoreType>? installedCores,
-    bool multiNodeAutoSelect = false,
-  }) {
-    return CoreSelectionEngine.resolve(
-      profile: this,
-      settings: settings,
-      chain: chain,
-      installedCores: installedCores,
-      multiNodeAutoSelect: multiNodeAutoSelect,
-    );
   }
 
   /// Returns a UI-safe shell of this profile with sensitive server credentials

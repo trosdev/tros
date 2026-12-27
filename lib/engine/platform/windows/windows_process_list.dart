@@ -49,8 +49,7 @@ typedef _CloseHandleDart = int Function(int hObject);
 
 /// Zero-process-spawn running Windows application enumerator using direct
 /// Win32 `CreateToolhelp32Snapshot` FFI (`kernel32.dll`).
-/// Returns deduplicated lowercase `.exe` basenames suitable for
-/// case-insensitive `process_name` split tunneling rules.
+/// Deduplicate case-insensitively while retaining the spelling for Xray.
 class WindowsProcessList {
   const WindowsProcessList._();
 
@@ -118,7 +117,7 @@ class WindowsProcessList {
     }
 
     final entry = calloc<_ProcessEntry32W>();
-    final names = <String>{};
+    final names = <String, String>{};
     try {
       entry.ref.dwSize = sizeOf<_ProcessEntry32W>();
       if (process32First(snapshot, entry) != 0) {
@@ -127,7 +126,7 @@ class WindowsProcessList {
           final lower = exe.toLowerCase();
           if (lower.endsWith('.exe') &&
               (includeSystemNoise || !_hiddenNoise.contains(lower))) {
-            names.add(lower);
+            names.putIfAbsent(lower, () => exe);
           }
         } while (process32Next(snapshot, entry) != 0);
       }
@@ -136,8 +135,8 @@ class WindowsProcessList {
       closeHandle(snapshot);
     }
 
-    final sorted = names.toList()..sort();
-    return sorted;
+    final sorted = names.keys.toList()..sort();
+    return sorted.map((key) => names[key]!).toList();
   }
 
   static String _readFixedUtf16(Array<Uint16> arr, int maxLen) {

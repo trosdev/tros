@@ -158,7 +158,7 @@ class _SplitTunnelScreenState extends ConsumerState<SplitTunnelScreen> {
       ],
     );
     if (path == null) return;
-    final norm = RoutingRule.normalizeProcessName(path);
+    final norm = RoutingRule.processBasename(path);
     if (norm.isNotEmpty) {
       await ref.read(trosProvider.notifier).addAppSplitEntries([norm]);
     }
@@ -180,7 +180,7 @@ class _SplitTunnelScreenState extends ConsumerState<SplitTunnelScreen> {
           final p = ctx.mono;
           final filtered = running.where((exe) {
             if (query.isEmpty) return true;
-            return exe.contains(query.toLowerCase());
+            return exe.toLowerCase().contains(query.toLowerCase());
           }).toList();
 
           return Dialog(
@@ -227,7 +227,7 @@ class _SplitTunnelScreenState extends ConsumerState<SplitTunnelScreen> {
                               itemCount: filtered.length,
                               itemBuilder: (_, idx) {
                                 final exe = filtered[idx];
-                                final already = existingSet.contains(exe);
+                                final already = existingSet.contains(exe.toLowerCase());
                                 final checked =
                                     already || selected.contains(exe);
                                 return InkWell(

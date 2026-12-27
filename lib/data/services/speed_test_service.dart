@@ -488,7 +488,9 @@ class SpeedTestService {
       );
 
       final CoreConfigBuilder builder = switch (resolvedCore) {
-        VpnCoreType.xray => const XrayConfigBuilder(),
+        VpnCoreType.xray => XrayConfigBuilder(
+          versionText: await runner.queryVersion(coreType: resolvedCore, binaryPath: binaryPath),
+        ),
         VpnCoreType.mihomo => const MihomoConfigBuilder(),
         _ => const SingBoxConfigBuilder(),
       };

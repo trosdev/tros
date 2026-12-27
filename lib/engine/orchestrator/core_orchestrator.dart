@@ -5,8 +5,10 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../data/services/auto_select_service.dart';
+import '../../data/services/core_downloader_service.dart';
 import '../../data/services/protected_profile_codec.dart';
 import '../../data/services/real_delay_service.dart';
 import '../../data/services/ruleset_service.dart';
@@ -23,6 +25,7 @@ import '../../domain/models/routing_rule.dart';
 import '../../domain/models/server_profile.dart';
 import '../../domain/models/vpn_core_type.dart';
 import '../../domain/models/vpn_protocol.dart';
+import '../../domain/models/xray_tun_plan.dart';
 import '../builders/amneziawg_config_builder.dart';
 import '../builders/mihomo_config_builder.dart';
 import '../builders/singbox_config_builder.dart';
@@ -35,11 +38,12 @@ import '../platform/windows/windows_core_runner.dart';
 import '../platform/windows/windows_dns_cache.dart';
 import '../platform/windows/windows_service_client.dart';
 import '../platform/windows/windows_system_proxy.dart';
+import '../platform/windows/xray_tun_probe.dart';
 import '../telemetry/core_telemetry_client.dart';
 
 /// Production multi-core lifecycle orchestrator supporting ALL 4 cores:
 ///   - sing-box (JSON, System Proxy + Privileged TUN + native WireGuard endpoints)
-///   - Xray-core (JSON, System Proxy + Privileged Chained sing-box TUN pre-core + gRPC stats)
+///   - Xray-core (JSON, System Proxy, native or bridged TUN, gRPC stats)
 ///   - Mihomo / Clash.Meta (YAML, System Proxy + Privileged TUN)
 ///   - AmneziaWG (INI `.conf`, Privileged native tunnel service + live transfer stats)
 class CoreOrchestrator {
@@ -54,6 +58,9 @@ class CoreOrchestrator {
     this.customRuleSetsDir,
     this.enableSystemProxy = true,
     this.winTunSettleDelay = const Duration(milliseconds: 450),
+    this.tunProbe = XrayTunProbe.verify,
+    this.strictProbeInterval = const Duration(seconds: 30),
+    this.isPortFree = _checkLoopbackPort,
   })  : _runner = runner ??
             (Platform.isWindows ? WindowsCoreRunner() : AndroidCoreRunner()),
         _serviceClient = serviceClient ?? WindowsServiceClient(),
@@ -76,13 +83,15 @@ class CoreOrchestrator {
   final String? customRuleSetsDir;
   final bool enableSystemProxy;
   final Duration winTunSettleDelay;
+  final Future<void> Function(String, Future<void>) tunProbe;
+  final Duration strictProbeInterval;
+  Timer? _strictProbeTimer;
+  Completer<void>? _strictProbeCancel;
+  final Future<bool> Function(int) isPortFree;
   final CoreTelemetryClient _telemetry;
   final RuleSetService _ruleSetService = RuleSetService();
   RuleSetPaths _cachedRuleSets = const RuleSetPaths();
   List<CoreBinaryStatus>? _cachedBinaries;
-  List<String> _activeTunSubnets = const [];
-  String? _activeTunInterface;
-  List<String> _activeKillSwitchEndpoints = const [];
 
   RuleSetPaths get ruleSets => _cachedRuleSets;
 
@@ -104,16 +113,56 @@ class CoreOrchestrator {
   bool _servicePollInFlight = false;
   int _lastServiceLogSeq = 0;
   bool _usingPrivilegedService = false;
+  bool _ownsSystemProxy = false;
+  int _missingServiceStatus = 0;
+  String? _nativeSession;
+  String? _runToken;
+  bool get _hasOwnedSession => _nativeSession != null || _runToken != null;
+  int? _nativePid;
+  AppLanguage _serviceLanguage = AppLanguage.ru;
+  int _disconnectSequence = 0;
+  Completer<void>? _nativeCancel;
   bool _intentionalStop = false;
   bool _uiVisible = true;
   int _activeControlPort = AppSettings.defaultClashApiPort;
   String? _activeClashApiSecret;
   AutoSelectPool? _activePool;
   AppSettings? _activeCoreSettings;
+  (String, int)? _diagnosticPeer;
+
+  // Equality only, in memory. Do not copy addresses, tokens or configuration
+  // into a diagnostic report. Connection mode is the only test variable.
+  static int? comparisonFingerprint(ServerProfile profile, AppSettings settings,
+      List<RoutingRule> rules, String? engineVersion) {
+    try {
+      final profileData = profile.toJson()
+        ..remove('latencyMs')..remove('downloadMbps')..remove('uploadMbps');
+      final preferences = settings.toJson()..remove('xrayTunMode');
+      return Object.hash(jsonEncode(profileData), jsonEncode(preferences),
+          jsonEncode(rules.map((r) => r.toJson()).toList()), engineVersion);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String? get diagnosticTestUrl => _activeCoreSettings?.connectionTestUrl;
+
+  Future<Map<String, dynamic>?> readNetworkMetrics() async {
+    final pid = _state.activePid;
+    if (!_usingPrivilegedService || !_state.phase.isActive ||
+        _state.engineSession?.hostMetrics != true ||
+        _state.activeMode != ConnectionMode.tun || pid == null) {
+      return null;
+    }
+    return _serviceClient.readNetworkMetrics(pid, _diagnosticPeer,
+        session: _nativeSession ?? _runToken ?? '',
+        allowGateway: _state.engineSession?.allowGateway == true);
+  }
   bool _activeHasExitHop = false;
   bool _activeIsRawProfile = false;
   int? _activeRawHttpPort;
-  bool _activeHasXrayPreCore = false;
+  int? get _clashPort => !_state.supportsLiveConnections ? null :
+      _state.activeCore == VpnCoreType.xray ? _xrayTunPreCoreControlPort : _activeControlPort;
   DateTime? _lastPrivilegedStopAt;
   final List<String> _recentCoreErrors = [];
 
@@ -169,12 +218,11 @@ class CoreOrchestrator {
             activeProfileId: activeProfileId,
             activeCore: activeCore,
             activeMode: activeMode,
-            socksProxyPort: InboundsHelper.xrayTunBridgePort(s),
-            clashControlPort:
-                _activeHasXrayPreCore ? _xrayTunPreCoreControlPort : null,
-            clashApiSecret:
-                _activeHasXrayPreCore ? _activeClashApiSecret : null,
-            activeClashProxyTag: _activeHasXrayPreCore ? 'xray-socks' : null,
+            socksProxyPort: _state.nativeXrayTun
+                ? null : InboundsHelper.xrayTunBridgePort(s),
+            clashControlPort: _clashPort,
+            clashApiSecret: _activeClashApiSecret,
+            activeClashProxyTag: _state.nativeXrayTun ? null : 'xray-socks',
           );
         }
         return ActiveVpnProbeContext(
@@ -314,7 +362,12 @@ class CoreOrchestrator {
             LogLevel.warn,
             'Обнаружен осиротевший процесс ядра в TrosVpnService (${health.coreType}) — останавливаю и освобождаю WinTUN.',
           );
-          await _stopServiceCoreAndWait();
+          await _stopServiceCoreAndWait(
+            session: health.nativeXrayTun && health.nativeSession.isNotEmpty
+                ? health.nativeSession : null,
+            pid: health.pids.firstOrNull,
+            runToken: health.runToken.isEmpty ? null : health.runToken,
+          );
         }
       } catch (_) {}
     }
@@ -434,80 +487,11 @@ class CoreOrchestrator {
     return !status.reachable;
   }
 
-  /// Extracts remote server `host:port` endpoints for the active tunnel
-  /// so `tros-service` native WFP Kill Switch can permit kernel-mode WireGuardNT
-  /// (`System`, PID 4) and initial handshakes without whitelisting all of System.
-  static List<String> extractKillSwitchEndpoints({
-    required ServerProfile profile,
-    required VpnCoreType core,
-    ChainContext? chain,
-    AutoSelectPool? pool,
-  }) {
-    final out = <String>[];
-    final seen = <String>{};
-
-    void addRaw(String raw) {
-      final trimmed = raw.trim();
-      if (trimmed.isEmpty || out.length >= 32) return;
-      final key = trimmed.toLowerCase();
-      if (seen.add(key)) out.add(trimmed);
-    }
-
-    void addHostPort(String host, int port) {
-      final h = host.trim();
-      if (h.isEmpty) return;
-      final lower = h.toLowerCase();
-      if (lower == 'localhost' ||
-          lower == '127.0.0.1' ||
-          lower == '::1' ||
-          lower == '0.0.0.0') {
-        return;
-      }
-      if (port > 0 && port <= 65535) {
-        final formatted = h.contains(':') && !h.startsWith('[')
-            ? '[$h]:$port'
-            : '$h:$port';
-        addRaw(formatted);
-      } else {
-        addRaw(h);
-      }
-    }
-
-    void addProfile(ServerProfile p) {
-      if (p.protocol == VpnProtocol.raw && core == VpnCoreType.amneziaWg) {
-        final raw = p.rawConfig ?? '';
-        for (final line in raw.split(RegExp(r'\r?\n'))) {
-          final t = line.trim();
-          if (t.isEmpty || t.startsWith('#') || t.startsWith(';')) continue;
-          final eq = t.indexOf('=');
-          if (eq <= 0) continue;
-          if (t.substring(0, eq).trim().toLowerCase() == 'endpoint') {
-            addRaw(t.substring(eq + 1));
-          }
-        }
-        return;
-      }
-      addHostPort(p.address, p.port);
-    }
-
-    if (chain?.entryHop != null) {
-      addProfile(chain!.entryHop!);
-    } else if (pool != null && pool.isMultiNode) {
-      for (final cand in pool.candidates) {
-        addProfile(cand);
-      }
-    } else {
-      addProfile(profile);
-    }
-    return out;
-  }
-
+  /// Only the service knows the validated process paths, adapter and AWG
+  /// endpoints. The client supplies user preferences, never WFP exceptions.
   Future<TrosServiceStatus> setKillSwitch({
     required bool enabled,
     required AppSettings settings,
-    List<String>? tunSubnets,
-    String? tunInterface,
-    List<String>? serverEndpoints,
   }) async {
     final health = await _serviceClient.checkHealth();
     if (!health.reachable) {
@@ -515,21 +499,20 @@ class CoreOrchestrator {
         'Kill Switch требует установленного фонового сервиса TrosVpnService (Настройки → Установить сервис).',
       );
     }
-    final bins = await detectBinaries();
-    final paths = bins
-        .map((b) => b.resolvedPath)
-        .whereType<String>()
-        .toList();
+    settings = settings.effectiveForCore;
+    if (enabled && settings.strictPrivacy && !health.supportsNativeXrayTun) {
+      throw StateError('Обновите службу Windows для строгой приватности.');
+    }
     final bootstrapDns = settings.bootstrapDns.trim();
     final st = await _serviceClient.setKillSwitch(
       enabled: enabled,
       allowLan: settings.killSwitchAllowLan,
-      corePaths: paths,
-      tunSubnets: tunSubnets ?? _activeTunSubnets,
-      tunInterface: tunInterface ?? _activeTunInterface,
-      serverEndpoints: serverEndpoints ?? _activeKillSwitchEndpoints,
       bootstrapDns: bootstrapDns.isNotEmpty ? [bootstrapDns] : const [],
     );
+    if (st.killSwitch != enabled ||
+        (enabled && (!st.hasWfpFilters || settings.strictPrivacy && !st.supportsNativeXrayTun))) {
+      throw StateError('Windows не подтвердила состояние фильтров Kill Switch.');
+    }
     final isWfp = st.supportsWfpKillSwitch || st.killSwitchBackend == 'wfp';
     _log(
       'KILLSWITCH',
@@ -654,13 +637,14 @@ class CoreOrchestrator {
     ChainContext? chain,
     AutoSelectPool? autoSelectPool,
     Set<VpnCoreType>? installedCores,
+    bool nativeServiceReady = false,
   }) {
     final usePool = autoSelectPool != null &&
         autoSelectPool.isMultiNode &&
         overrideCore == null;
     final resolved = overrideCore != null && overrideCore.isConcrete
         ? overrideCore
-        : (usePool
+        : (usePool && !XrayTunPlan.explicitlyRequested(profile, settings)
             ? autoSelectPool.resolvedCore
             : CoreSelectionEngine.resolve(
                 profile: profile,
@@ -675,7 +659,17 @@ class CoreOrchestrator {
                 multiNodeAutoSelect: false,
               ).primaryCore);
 
-    final builder = _builders[resolved];
+    final plan = XrayTunPlan.resolve(
+      core: resolved, profile: profile, settings: settings.effectiveForCore,
+      rules: settings.effectiveRulesForCore(rules),
+      hasChainOrPool: chain?.isNotEmpty == true || usePool,
+      nativeInstalled: nativeServiceReady &&
+          (_cachedBinaries?.any((b) => b.readyForNativeXray) ?? false),
+    );
+    final builder = resolved == VpnCoreType.xray
+        ? XrayConfigBuilder(tunPlan: plan, versionText: _cachedBinaries
+            ?.where((b) => b.coreType == resolved).firstOrNull?.versionText)
+        : _builders[resolved];
     if (builder == null) {
       return ConfigBuildResult(
         coreType: resolved,
@@ -710,6 +704,7 @@ class CoreOrchestrator {
     final effRules = settings.effectiveRulesForCore(rules);
 
     try {
+      if (plan.blocked) throw UnsupportedError(plan.reason!);
       final result = builder.build(
         profile: previewProfile,
         settings: effSettings,
@@ -808,8 +803,11 @@ class CoreOrchestrator {
         }
       }
 
-      final missingWintun = Platform.isWindows && type == VpnCoreType.mihomo &&
-          found != null && !File(p.join(p.dirname(found), 'wintun.dll')).existsSync();
+      final missingWintun = Platform.isWindows && found != null &&
+          ((type == VpnCoreType.mihomo &&
+              !File(p.join(p.dirname(found), 'wintun.dll')).existsSync()) ||
+           (type == VpnCoreType.xray && XrayTunPlan.supportedVersion(versionText) &&
+              !await CoreDownloaderService.hasNativeWintun(found)));
       return CoreBinaryStatus(
         coreType: type,
         expectedFileName: fileNames.first,
@@ -818,7 +816,7 @@ class CoreOrchestrator {
         missingWintun: missingWintun,
         readyForService: !Platform.isWindows || (found != null &&
             isPathTrustedForService(found, type) &&
-            !missingWintun &&
+            (type != VpnCoreType.mihomo || !missingWintun) &&
             (type != VpnCoreType.amneziaWg ||
                 p.basename(found).toLowerCase() == 'amneziawg.exe')),
       );
@@ -910,27 +908,14 @@ class CoreOrchestrator {
   }
 
   Future<bool> closeAllActiveConnections() async {
-    final activeCore = _state.activeCore;
-    if (!_state.phase.isActive || activeCore == null) return false;
-    final port = (activeCore == VpnCoreType.xray &&
-            _state.activeMode == ConnectionMode.tun)
-        ? _xrayTunPreCoreControlPort
-        : _activeControlPort;
-    if (activeCore == VpnCoreType.singBox ||
-        activeCore == VpnCoreType.mihomo ||
-        (activeCore == VpnCoreType.xray &&
-            _state.activeMode == ConnectionMode.tun)) {
-      final ok = await _telemetry.closeAllClashConnections(
-        port,
-        secret: _activeClashApiSecret,
-      );
-      if (ok) {
-        _emit(_state.copyWith(activeConnections: const []));
-        _log('ORCHESTRATOR', LogLevel.info, 'Все активные соединения сброшены.');
-      }
-      return ok;
-    }
-    return false;
+    final port = _clashPort;
+    if (port == null) return false;
+    final session = _state.sessionKey;
+    final ok = await _telemetry.closeAllClashConnections(port, secret: _activeClashApiSecret);
+    if (!ok || _state.sessionKey != session) return false;
+    _emit(_state.copyWith(activeConnections: const []));
+    _log('ORCHESTRATOR', LogLevel.info, 'Все активные соединения сброшены.');
+    return true;
   }
 
   /// Clears persistent core DNS/FakeIP cache files (`cache.db`), flushes live
@@ -941,13 +926,7 @@ class CoreOrchestrator {
     var liveFlushed = false;
     final activeCore = _state.activeCore;
     if (_state.phase.isActive && activeCore != null) {
-      final clashPort = (activeCore == VpnCoreType.xray &&
-              _state.activeMode == ConnectionMode.tun)
-          ? _xrayTunPreCoreControlPort
-          : ((activeCore == VpnCoreType.singBox ||
-                  activeCore == VpnCoreType.mihomo)
-              ? _activeControlPort
-              : null);
+      final clashPort = _clashPort;
       if (clashPort != null) {
         final pathsToFlush = <String>[
           '/cache/fakeip/flush',
@@ -1039,13 +1018,14 @@ class CoreOrchestrator {
     final tag = pool.tagForProfileId(profileId);
     if (tag == null) return false;
 
+    final session = _state.sessionKey;
     final ok = await ClashProxyApi.selectProxy(
       port: _activeControlPort,
       groupName: group,
       proxyName: tag,
       secret: _activeClashApiSecret,
     );
-    if (!ok) return false;
+    if (!ok || _state.sessionKey != session || !identical(pool, _activePool)) return false;
 
     _emit(
       _state.copyWith(
@@ -1073,13 +1053,14 @@ class CoreOrchestrator {
         !pool.usesSpreadGroup) {
       return false;
     }
+    final session = _state.sessionKey;
     final ok = await ClashProxyApi.selectProxy(
       port: _activeControlPort,
       groupName: AutoSelectPool.mihomoSelectorTag,
       proxyName: AutoSelectPool.mihomoSpreadGroupTag,
       secret: _activeClashApiSecret,
     );
-    if (!ok) return false;
+    if (!ok || _state.sessionKey != session || !identical(pool, _activePool)) return false;
 
     _emit(
       _state.copyWith(
@@ -1149,11 +1130,31 @@ class CoreOrchestrator {
     ChainContext? chain,
     AutoSelectPool? autoSelectPool,
   }) {
+    final connectSequence = _disconnectSequence;
+    final connecting = Stopwatch()..start();
     return _enqueue(() async {
+      if (connectSequence != _disconnectSequence) return;
+      if (_hasOwnedSession && !_usingPrivilegedService &&
+          !await _releaseServiceSession()) {
+        _emit(VpnRuntimeState(phase: VpnPhase.error, errorMessage: _serviceStopError));
+        return;
+      }
       final wasConnected = _state.phase == VpnPhase.connected ||
           _runner.isRunning ||
           _usingPrivilegedService;
       final previousState = _state;
+      // Older settings files may combine "All traffic" with a proxy-only
+      // inbound. Do not start a partial route under the full-tunnel label.
+      if (settings.routingMode == RoutingMode.global &&
+          settings.effectiveForCore.connectionMode != ConnectionMode.tun) {
+        _emit(previousState.copyWith(
+          phase: wasConnected ? VpnPhase.connected : VpnPhase.error,
+          errorMessage: settings.language == AppLanguage.en
+              ? 'All traffic requires TUN. Select TUN or switch to Rules.'
+              : 'Для режима «Весь трафик» нужен TUN. Включите TUN или выберите «По правилам».',
+        ));
+        return;
+      }
 
       // 0. Decrypt protected profiles (main + chain hops + auto-select pool) transiently in memory.
       final ServerProfile runtimeProfile;
@@ -1210,7 +1211,7 @@ class CoreOrchestrator {
 
       final effSettings = settings.effectiveForCore;
       final effRules = settings.effectiveRulesForCore(rules);
-      if (settings.killSwitch) {
+      if (effSettings.killSwitch) {
         _log(
           'KILLSWITCH',
           LogLevel.info,
@@ -1259,9 +1260,35 @@ class CoreOrchestrator {
         _log('ORCHESTRATOR', LogLevel.warn, resolution.warning!);
       }
 
-      final primaryCore =
-          runtimePool != null ? runtimePool.resolvedCore : resolution.primaryCore;
-      final fallbackCore = settings.globalCore.isConcrete
+      final requested = XrayTunPlan.explicitlyRequested(runtimeProfile, settings);
+      final primaryCore = requested
+          ? VpnCoreType.xray
+          : runtimePool?.resolvedCore ?? resolution.primaryCore;
+      final autoNativeReady = Platform.isWindows &&
+          effSettings.connectionMode == ConnectionMode.tun &&
+          effSettings.xrayTunMode == XrayTunMode.auto &&
+          allBins.any((b) => b.readyForNativeXray) &&
+          (await _serviceClient.checkHealth()).supportsNativeXrayTun;
+      XrayTunPlan planFor(VpnCoreType core) => XrayTunPlan.resolve(
+        core: core,
+        profile: requested ? runtimeProfile : initialRuntimeProfile,
+        settings: effSettings,
+        rules: effRules,
+        hasChainOrPool: runtimeChain?.isNotEmpty == true ||
+            runtimePool != null || (requested && autoSelectPool?.isMultiNode == true),
+        nativeInstalled: autoNativeReady,
+      );
+      final plan = planFor(primaryCore);
+      if (plan.blocked) {
+        final message = '${primaryCore.badge} · ${plan.reason}';
+        _log('XRAY', LogLevel.warn, message);
+        _emit(previousState.copyWith(
+          phase: wasConnected ? VpnPhase.connected : VpnPhase.error,
+          errorMessage: message,
+        ));
+        return;
+      }
+      final fallbackCore = settings.globalCore.isConcrete || plan.native
           ? null
           : (runtimePool != null ? runtimePool.fallbackCore : resolution.fallbackCore);
       final previousCore = previousState.activeCore;
@@ -1274,6 +1301,10 @@ class CoreOrchestrator {
 
       // 2. Attempt #1 on the deterministically selected primary core.
       final firstAttempt = await _attemptCoreConnect(
+        connectSequence: connectSequence,
+        plan: plan,
+        connecting: connecting,
+        resolution: resolution,
         resolvedCore: primaryCore,
         initialActiveProfileId: initialActiveProfileId,
         initialRuntimeProfile: initialRuntimeProfile,
@@ -1286,7 +1317,7 @@ class CoreOrchestrator {
         wasConnected: wasConnected,
         previousCore: previousCore,
       );
-      if (firstAttempt.succeeded) return;
+      if (firstAttempt.succeeded || connectSequence != _disconnectSequence) return;
 
       // 3. Silent 1x Fallback (`sing-box <-> Xray`, `Mihomo -> sing-box`, or
       //    plain WireGuard `AmneziaWG -> sing-box`). Strictly bounded to 1 retry,
@@ -1297,10 +1328,11 @@ class CoreOrchestrator {
           initialRuntimeProfile.protocol != VpnProtocol.raw &&
           !settings.globalCore.isConcrete;
 
-      final fallbackHasBinary = canTryFallback &&
+      final fallbackPlan = canTryFallback ? planFor(fallbackCore) : null;
+      final fallbackHasBinary = canTryFallback && fallbackPlan != null &&
           allBins.any((b) => b.coreType == fallbackCore && b.isInstalled) &&
-          (fallbackCore != VpnCoreType.xray ||
-              effSettings.connectionMode != ConnectionMode.tun ||
+          !fallbackPlan.blocked &&
+          (!fallbackPlan.bridge ||
               allBins.any(
                 (b) => b.coreType == VpnCoreType.singBox && b.isInstalled,
               ));
@@ -1350,9 +1382,16 @@ class CoreOrchestrator {
         }
 
         final secondAttempt = await _attemptCoreConnect(
+          connectSequence: connectSequence,
+          plan: fallbackPlan,
+          connecting: connecting,
+          resolution: resolution,
+          fallbackFrom: primaryCore,
+          failure: firstAttempt.failure,
           resolvedCore: fallbackCore,
-          initialActiveProfileId: initialActiveProfileId,
-          initialRuntimeProfile: initialRuntimeProfile,
+          initialActiveProfileId: fallbackPool?.initialProfileId ?? initialActiveProfileId,
+          initialRuntimeProfile: fallbackPool?.candidates
+              .where((p) => p.id == fallbackPool!.initialProfileId).firstOrNull ?? initialRuntimeProfile,
           settings: settings,
           effSettings: effSettings,
           effRules: effRules,
@@ -1403,6 +1442,12 @@ class CoreOrchestrator {
 
   /// Executes a single isolated connect attempt for [resolvedCore]. Never recurses.
   Future<_CoreAttemptResult> _attemptCoreConnect({
+    required int connectSequence,
+    required XrayTunPlan plan,
+    required Stopwatch connecting,
+    required CoreResolution resolution,
+    VpnCoreType? fallbackFrom,
+    StartFailure? failure,
     required VpnCoreType resolvedCore,
     required String initialActiveProfileId,
     required ServerProfile initialRuntimeProfile,
@@ -1415,6 +1460,47 @@ class CoreOrchestrator {
     required bool wasConnected,
     required VpnCoreType? previousCore,
   }) async {
+    EngineSession sessionInfo([TrosServiceStatus? service]) {
+      final profile = initialRuntimeProfile;
+      final tun = effSettings.connectionMode == ConnectionMode.tun;
+      final oneNode = runtimePool == null && runtimeChain?.isNotEmpty != true &&
+          !profile.hasDetourChain && profile.protocol != VpnProtocol.raw;
+      final isManaged = tun && profile.protocol != VpnProtocol.raw &&
+          (resolvedCore == VpnCoreType.xray || resolvedCore == VpnCoreType.singBox);
+      final lan = effRules.where((r) => r.builtInKey == BuiltInRuleKeys.lan)
+          .firstOrNull?.enabled ?? effSettings.bypassLan;
+      final automatic = runtimePool != null;
+      final manual = resolution.isDebugOverride;
+      final protocol = profile.protocol.label;
+      final explanation = manual ? 'Ядро выбрано вручную'
+          : automatic ? 'Автовыбор сервера · ${resolvedCore.badge}'
+          : resolution.reason;
+      final english = manual ? 'Manually selected engine'
+          : automatic ? 'Auto select · ${resolvedCore.badge}'
+          : profile.protocol == VpnProtocol.raw ? 'Engine specified by the imported configuration'
+          : effSettings.tlsFragmentEnabled ? 'TLS fragmentation · $protocol'
+          : !oneNode ? 'Engine compatible with all hops'
+          : profile.security == SecurityType.reality ? '$protocol + REALITY · ${resolution.primaryCore.badge}'
+          : '$protocol · ${resolution.primaryCore.badge}';
+      return EngineSession(
+        connectMs: connecting.elapsedMilliseconds,
+        selection: explanation,
+        selectionEn: english,
+        bridgeReason: plan.bridge ? plan.reason : null,
+        fallbackFrom: fallbackFrom,
+        failure: failure,
+        managedTun: isManaged,
+        hostMetrics: service?.supportsNetworkMetrics == true,
+        allowGateway: service?.supportsNetworkMetrics == true && isManaged &&
+            lan && !effSettings.killSwitch && !effSettings.strictPrivacy,
+        comparisonKey: oneNode && resolvedCore == VpnCoreType.xray && tun &&
+            fallbackFrom == null && !wasConnected && effSettings.routingMode == RoutingMode.global
+            ? comparisonFingerprint(profile, effSettings, effRules,
+                allBins.where((b) => b.coreType == resolvedCore).firstOrNull?.versionText)
+            : null,
+      );
+    }
+
     // 1. Validate capability matrix across main profile, embedded detour chains, AND Chain hops BEFORE touching tunnel.
     final hopsToCheck = <(ServerProfile, bool)>[
       (initialRuntimeProfile, false),
@@ -1440,7 +1526,7 @@ class CoreOrchestrator {
       if (!compat.supported) {
         final msg = compat.reason ?? 'Несовместимое ядро ${resolvedCore.badge}';
         _log('ORCHESTRATOR', LogLevel.error, msg);
-        return _CoreAttemptResult.fallbackEligible(msg, toreDownPrevious: false);
+        return _CoreAttemptResult.fallbackEligible(msg, failure: StartFailure.config, toreDownPrevious: false);
       }
     }
 
@@ -1448,7 +1534,7 @@ class CoreOrchestrator {
     if (builder == null) {
       final msg = 'Адаптер ${resolvedCore.badge} недоступен.';
       _log('ORCHESTRATOR', LogLevel.error, msg);
-      return _CoreAttemptResult.fallbackEligible(msg, toreDownPrevious: false);
+      return _CoreAttemptResult.fallbackEligible(msg, failure: StartFailure.missing, toreDownPrevious: false);
     }
 
     final needsPrivilegedService = Platform.isWindows &&
@@ -1467,7 +1553,37 @@ class CoreOrchestrator {
       }
     }
 
+    if (effSettings.killSwitch && effSettings.killSwitchFirewallBlock &&
+        (svcHealth == null || !svcHealth.hasWfpFilters || !svcHealth.supportsNativeXrayTun)) {
+      return _CoreAttemptResult.hardFailure(settings.language == AppLanguage.en
+          ? 'Update the Windows service to 1.6.1+ and verify Kill Switch before connecting.'
+          : 'Обновите службу Windows до 1.6.1+ и проверьте Kill Switch перед подключением.');
+    }
     var effectiveBins = allBins;
+    if (plan.native) {
+      final protected = effSettings.killSwitch && effSettings.killSwitchFirewallBlock;
+      if (svcHealth == null || !svcHealth.supportsNativeXrayTun ||
+          protected != svcHealth.killSwitch || (protected && !svcHealth.hasWfpFilters)) {
+        return _CoreAttemptResult.hardFailure(settings.language == AppLanguage.en
+            ? 'Xray Native TUN requires service 1.6.1+ and matching Kill Switch state.'
+            : 'Для Xray Native TUN нужны служба 1.6.1+ и подтверждённое состояние Kill Switch.');
+      }
+      final xray = allBins.where((b) => b.coreType == VpnCoreType.xray).firstOrNull;
+      if (xray == null || !xray.readyForNativeXray ||
+          !File(p.join(p.dirname(xray.resolvedPath!), 'wintun.dll')).existsSync() ||
+          !XrayTunPlan.supportedVersion(await _runner.queryVersion(
+            coreType: VpnCoreType.xray, binaryPath: xray.resolvedPath!,
+          ))) {
+        _cachedBinaries = null;
+        return _CoreAttemptResult.hardFailure(settings.language == AppLanguage.en
+            ? 'Update Xray to ${XrayTunPlan.minimumVersion}+ and install Wintun in Engine & cores.'
+            : 'Обновите Xray до ${XrayTunPlan.minimumVersion}+ и установите Wintun в разделе «Движок и ядра».');
+      }
+      _log('XRAY', LogLevel.info, 'Xray Native TUN · Wintun → Xray-core');
+    } else if (plan.bridge) {
+      _log('XRAY', LogLevel.info,
+          'TUN · sing-box → SOCKS5 → Xray-core${plan.reason == null ? '' : ' · ${plan.reason}'}');
+    }
 
     // P0.1: When launching via privileged SYSTEM service, binaries MUST live in
     // admin-protected directories (e.g. C:\ProgramData\tros\cores), never %APPDATA%.
@@ -1499,14 +1615,14 @@ class CoreOrchestrator {
 
       try {
         await ensureTrustedCore(resolvedCore);
-        if (resolvedCore == VpnCoreType.xray) {
+        if (plan.bridge) {
           await ensureTrustedCore(VpnCoreType.singBox);
         }
       } catch (e) {
         final msg =
             'Не удалось установить доверенное ядро ${resolvedCore.badge} в ${trustedServiceCoresDirectory()}: $e';
         _log('SERVICE', LogLevel.error, msg);
-        return _CoreAttemptResult.fallbackEligible(msg, toreDownPrevious: false);
+        return _CoreAttemptResult.fallbackEligible(msg, failure: StartFailure.missing, toreDownPrevious: false);
       }
     }
 
@@ -1538,7 +1654,7 @@ class CoreOrchestrator {
       final msg =
           'Бинарник ${resolvedCore.badge} не найден. Скачайте ядро в Настройках или проверьте $coresDir.';
       _log('ORCHESTRATOR', LogLevel.error, msg);
-      return _CoreAttemptResult.fallbackEligible(msg, toreDownPrevious: false);
+      return _CoreAttemptResult.fallbackEligible(msg, failure: StartFailure.missing, toreDownPrevious: false);
     }
 
     // P1.5: Mihomo TUN requires wintun.dll next to mihomo.exe on clean Windows.
@@ -1562,7 +1678,7 @@ class CoreOrchestrator {
           _log('ORCHESTRATOR', LogLevel.warn, msg);
           return const _CoreAttemptResult.fallbackEligible(
             msg,
-            toreDownPrevious: false,
+            failure: StartFailure.missing, toreDownPrevious: false,
           );
         }
       }
@@ -1573,7 +1689,11 @@ class CoreOrchestrator {
 
     final ConfigBuildResult buildResult;
     try {
-      buildResult = builder.build(
+      final sessionBuilder = resolvedCore == VpnCoreType.xray
+          ? XrayConfigBuilder(tunPlan: plan, versionText: effectiveBins
+              .where((b) => b.coreType == resolvedCore).firstOrNull?.versionText)
+          : builder;
+      buildResult = sessionBuilder.build(
         profile: initialRuntimeProfile,
         settings: effSettings,
         rules: effRules,
@@ -1586,7 +1706,7 @@ class CoreOrchestrator {
     } on UnsupportedError catch (e) {
       final msg = e.message ?? 'Профиль несовместим с ${resolvedCore.badge}';
       _log(resolvedCore.badge, LogLevel.error, msg);
-      return _CoreAttemptResult.fallbackEligible(msg, toreDownPrevious: false);
+      return _CoreAttemptResult.fallbackEligible(msg, failure: StartFailure.config, toreDownPrevious: false);
     }
 
     for (final w in buildResult.warnings) {
@@ -1603,10 +1723,19 @@ class CoreOrchestrator {
         LogLevel.info,
         'Pre-flight проверка конфига через ${resolvedCore.badge}...',
       );
-      final validation = await _runner.validateConfig(
-        paths: paths,
-        configFilePath: paths.candidateConfigPath,
-      );
+      final CoreValidationResult validation;
+      try {
+        validation = await _runner.validateConfig(
+          paths: paths,
+          configFilePath: paths.candidateConfigPath,
+        );
+      } on Exception catch (e) {
+        final msg = settings.language == AppLanguage.en
+            ? 'Could not validate ${resolvedCore.badge} configuration.'
+            : 'Не удалось проверить конфигурацию ${resolvedCore.badge}.';
+        _log('ORCHESTRATOR', LogLevel.error, '$msg (${e.runtimeType})');
+        return _CoreAttemptResult.hardFailure(msg);
+      }
       if (!validation.valid) {
         final detail = validation.output.isEmpty
             ? 'Конфиг не прошёл проверку ${resolvedCore.badge}.'
@@ -1618,7 +1747,7 @@ class CoreOrchestrator {
         );
         return _CoreAttemptResult.fallbackEligible(
           'Ошибка конфига ${resolvedCore.badge}: $detail',
-          toreDownPrevious: false,
+          failure: StartFailure.config, toreDownPrevious: false,
         );
       }
       _log('ORCHESTRATOR', LogLevel.info, 'Конфиг ${resolvedCore.badge} валиден.');
@@ -1626,14 +1755,14 @@ class CoreOrchestrator {
 
     // For Xray in TUN mode, also prepare & validate the sing-box TUN pre-core config.
     String? xrayPreCoreConfigPath;
-    if (needsPrivilegedService && resolvedCore == VpnCoreType.xray) {
+    if (needsPrivilegedService && plan.bridge) {
       if (singBoxBinPath == null) {
         const msg =
             'Для Xray TUN-связки требуется sing-box.exe в папке ядер (используется как TUN pre-core).';
         _log('ORCHESTRATOR', LogLevel.error, msg);
         return const _CoreAttemptResult.fallbackEligible(
           msg,
-          toreDownPrevious: false,
+          failure: StartFailure.missing, toreDownPrevious: false,
         );
       }
       final preCoreJson = SingBoxTunPreCoreBuilder.build(
@@ -1666,7 +1795,7 @@ class CoreOrchestrator {
         _log('ORCHESTRATOR', LogLevel.error, msg);
         return _CoreAttemptResult.fallbackEligible(
           msg,
-          toreDownPrevious: false,
+          failure: StartFailure.config, toreDownPrevious: false,
         );
       }
       xrayPreCoreConfigPath = p.join(paths.workingDir.path, 'tun_precore.json');
@@ -1687,8 +1816,7 @@ class CoreOrchestrator {
             if (resolvedCore == VpnCoreType.xray &&
                 effSettings.connectionMode != ConnectionMode.tun)
               effSettings.mixedPort + 1,
-            if (resolvedCore == VpnCoreType.xray &&
-                effSettings.connectionMode == ConnectionMode.tun)
+            if (plan.bridge)
               InboundsHelper.xrayTunBridgePort(effSettings),
             if (resolvedCore != VpnCoreType.amneziaWg &&
                 effSettings.lanSharingEnabled)
@@ -1701,6 +1829,10 @@ class CoreOrchestrator {
           ];
 
     var didTeardown = false;
+    if (connectSequence != _disconnectSequence) {
+      // The serialized disconnect immediately follows this attempt.
+      return const _CoreAttemptResult.success();
+    }
     if (wasConnected) {
       _emit(_state.copyWith(phase: VpnPhase.switching, clearError: true));
       _log(
@@ -1709,6 +1841,9 @@ class CoreOrchestrator {
         'Переключение ядра: остановка ${_state.activeCore?.badge ?? 'активного'} перед запуском ${resolvedCore.badge}...',
       );
       await _teardownActiveCore();
+      if (_hasOwnedSession) {
+        return _CoreAttemptResult.hardFailure(_serviceStopError, toreDownPrevious: true);
+      }
       didTeardown = true;
     } else {
       _emit(_state.copyWith(phase: VpnPhase.preparing, clearError: true));
@@ -1732,7 +1867,7 @@ class CoreOrchestrator {
             busyPort == effSettings.mixedPort + 1) {
           return _CoreAttemptResult.fallbackEligible(
             msg,
-            toreDownPrevious: didTeardown,
+            failure: StartFailure.port, toreDownPrevious: didTeardown,
           );
         }
         return _CoreAttemptResult.hardFailure(
@@ -1742,22 +1877,11 @@ class CoreOrchestrator {
       }
     }
 
+    if (connectSequence != _disconnectSequence) return const _CoreAttemptResult.success();
+
     // 5. Atomically promote validated candidate -> active config file.
     await AtomicFileWriter.replaceFile(candidateFile.path, paths.configFilePath);
 
-    _activeTunSubnets =
-        _extractProfileTunSubnets(initialRuntimeProfile, resolvedCore);
-    _activeTunInterface = resolvedCore == VpnCoreType.amneziaWg
-        ? 'tros_awg'
-        : (effSettings.connectionMode == ConnectionMode.tun
-            ? 'tros-tun'
-            : null);
-    _activeKillSwitchEndpoints = extractKillSwitchEndpoints(
-      profile: initialRuntimeProfile,
-      core: resolvedCore,
-      chain: runtimeChain,
-      pool: runtimePool,
-    );
     final livePoolCapable = runtimePool != null &&
         runtimePool.isMultiNode &&
         (resolvedCore == VpnCoreType.singBox ||
@@ -1766,6 +1890,9 @@ class CoreOrchestrator {
     _emit(
       _state.copyWith(
         phase: VpnPhase.connecting,
+        nativeXrayTun: plan.native,
+        activeDnsMode: effSettings.dnsMode,
+        activeRoutingMode: effSettings.routingMode,
         activeProfileId: initialActiveProfileId,
         activeCore: resolvedCore,
         activeMode: resolvedCore == VpnCoreType.amneziaWg
@@ -1785,18 +1912,83 @@ class CoreOrchestrator {
       ),
     );
 
+    // Publish one coherent snapshot before notifying listeners. In particular
+    // a diagnostics listener can read the probe target on the very first tick.
+    Future<void> connected(int? pid, {TrosServiceStatus? service, int? rawPort}) async {
+      final bridge = xrayPreCoreConfigPath != null;
+      final source = bridge ? VpnCoreType.singBox : resolvedCore;
+      _activeControlPort = paths.controlPort;
+      _activeClashApiSecret = (source == VpnCoreType.singBox || source == VpnCoreType.mihomo) &&
+          (!isRawProfile || bridge) ? sessionClashApiSecret : null;
+      _activePool = livePoolCapable ? runtimePool : null;
+      _activeCoreSettings = effSettings;
+      _activeHasExitHop = runtimeChain?.exitHop != null;
+      _activeIsRawProfile = isRawProfile;
+      _activeRawHttpPort = isRawProfile ? rawPort : null;
+      _usingPrivilegedService = service != null;
+      _diagnosticPeer = service?.supportsNetworkMetrics == true &&
+          runtimePool == null && runtimeChain?.isNotEmpty != true &&
+          !initialRuntimeProfile.hasDetourChain && !isRawProfile &&
+          InternetAddress.tryParse(initialRuntimeProfile.address)?.type == InternetAddressType.IPv4
+          ? (initialRuntimeProfile.address, initialRuntimeProfile.port) : null;
+      _emit(_state.copyWith(
+        phase: VpnPhase.connected,
+        connectedAt: DateTime.now(),
+        engineSession: sessionInfo(service),
+        activePid: pid,
+        clearPid: pid == null,
+        downBytesPerSec: 0,
+        upBytesPerSec: 0,
+        speedHistory: const [],
+        activeConnections: const [],
+        totalDownBytes: 0,
+        totalUpBytes: 0,
+        clearError: true,
+      ));
+      if (service != null) {
+        _missingServiceStatus = 0;
+        _startServicePolling();
+      }
+      if (effSettings.strictPrivacy) _watchStrictTunnel(effSettings);
+      await _telemetry.start(
+        coreType: source,
+        controlPort: bridge ? _xrayTunPreCoreControlPort : paths.controlPort,
+        clashApiSecret: _activeClashApiSecret,
+        serviceClient: source == VpnCoreType.amneziaWg ? _serviceClient : null,
+        xrayOutboundTags: source == VpnCoreType.xray && !isRawProfile
+            ? {_activeHasExitHop ? 'chain-exit' : 'proxy', 'direct'} : null,
+        onSample: _handleTelemetrySample,
+        onConnections: _state.supportsLiveConnections ? _handleConnectionsUpdate : null,
+      );
+    }
+
     // 6A. Launch via Go Privileged Windows Service (TUN / Xray TUN / AmneziaWG).
     if (needsPrivilegedService) {
+      final cancel = plan.native ? Completer<void>() : null;
+      _nativeCancel = cancel;
       try {
         // Ensure no stale/orphaned core is still running inside TrosVpnService
         // and enforce a clean WinTUN settle window after any recent stop.
-        await _ensureServiceIdleAndTunSettled();
+        final guarded = svcHealth!.supportsOwnedRuns;
+        await _ensureServiceIdleAndTunSettled(legacy: !guarded && !plan.native);
 
-        // Advance our service log cursor past any pre-existing stop/old entries
-        // before starting a fresh session so old disconnect lines never bleed in.
-        await _advanceServiceLogCursor();
+        // Newer services clear logs on start. Their sequence numbers also
+        // restart at zero after a service restart or upgrade.
+        if (guarded || plan.native) {
+          _lastServiceLogSeq = 0;
+        } else {
+          await _advanceServiceLogCursor();
+        }
 
+        if (connectSequence != _disconnectSequence) return const _CoreAttemptResult.success();
+        _serviceLanguage = effSettings.language;
+        if (plan.native) {
+          _nativeSession = const Uuid().v4();
+        } else if (guarded) {
+          _runToken = const Uuid().v4();
+        }
         var svcStatus = await _startViaService(
+          nativeSession: _nativeSession,
           core: resolvedCore,
           paths: paths,
           settings: effSettings,
@@ -1804,6 +1996,36 @@ class CoreOrchestrator {
           singBoxBinPath: singBoxBinPath,
           xrayPreCoreConfigPath: xrayPreCoreConfigPath,
         );
+
+        if (effSettings.killSwitch && effSettings.killSwitchFirewallBlock &&
+            (!svcStatus.hasWfpFilters || !svcStatus.protectionVerified)) {
+          throw StateError('Windows не подтвердила фильтры активного туннеля.');
+        }
+        if (cancel != null) {
+          // A local gRPC listener or a synthetic TCP SYN-ACK from the
+          // userspace network stack does not prove a working connection.
+          final session = _nativeSession!;
+          final pid = svcStatus.pids.firstOrNull;
+          if (!svcStatus.matchesNativeSession(session, pid, protection: effSettings.killSwitch && effSettings.killSwitchFirewallBlock, strict: effSettings.strictPrivacy)) {
+            throw StateError('Xray Native TUN: invalid service session');
+          }
+          _nativePid = pid;
+          if (!cancel.isCompleted) {
+            await Future.any([
+              tunProbe(effSettings.connectionTestUrl, cancel.future)
+                  .timeout(const Duration(seconds: 9)),
+              cancel.future,
+            ]);
+          }
+          if (!cancel.isCompleted &&
+              !(await _serviceClient.checkHealth()).matchesNativeSession(session, pid, protection: effSettings.killSwitch && effSettings.killSwitchFirewallBlock, strict: effSettings.strictPrivacy)) {
+            throw StateError('Xray Native TUN: service session changed');
+          }
+          if (cancel.isCompleted) {
+            await _teardownActiveCore();
+            return const _CoreAttemptResult.success();
+          }
+        }
 
         // Compatibility guard when an older TrosVpnService (< 1.3.0) is still
         // installed: verify the TUN process survives initial WinTUN bring-up
@@ -1822,81 +2044,38 @@ class CoreOrchestrator {
           );
         }
 
-        _usingPrivilegedService = true;
-        _startServicePolling();
-
-        if (settings.killSwitch && settings.killSwitchFirewallBlock) {
-          await setKillSwitch(
-            enabled: true,
-            settings: settings,
-            tunSubnets: _activeTunSubnets,
-            tunInterface: _activeTunInterface,
-            serverEndpoints: _activeKillSwitchEndpoints,
-          );
+        if (connectSequence != _disconnectSequence) {
+          _usingPrivilegedService = true;
+          await _teardownActiveCore();
+          return const _CoreAttemptResult.success();
         }
-
-        _emit(
-          _state.copyWith(
-            phase: VpnPhase.connected,
-            connectedAt: DateTime.now(),
-            activePid: svcStatus.pids.isNotEmpty ? svcStatus.pids.first : null,
-            clearPid: svcStatus.pids.isEmpty,
-            downBytesPerSec: 0,
-            upBytesPerSec: 0,
-            speedHistory: const [],
-            activeConnections: const [],
-            totalDownBytes: 0,
-            totalUpBytes: 0,
-            clearError: true,
-          ),
-        );
-
-        // Real telemetry for ALL 4 privileged TUN cores (including AmneziaWG!).
-        _activeControlPort = paths.controlPort;
-        _activeClashApiSecret =
-            (!isRawProfile || xrayPreCoreConfigPath != null)
-                ? sessionClashApiSecret
-                : null;
-        _activePool = livePoolCapable ? runtimePool : null;
-        _activeCoreSettings = effSettings;
-        _activeHasExitHop = runtimeChain?.exitHop != null;
-        _activeIsRawProfile = isRawProfile;
-        _activeRawHttpPort = isRawProfile
-            ? _detectRawHttpProxyPort(initialRuntimeProfile, resolvedCore)
-            : null;
-        _activeHasXrayPreCore = xrayPreCoreConfigPath != null;
-        if (resolvedCore == VpnCoreType.singBox ||
-            resolvedCore == VpnCoreType.mihomo) {
-          await _telemetry.start(
-            coreType: resolvedCore,
-            controlPort: paths.controlPort,
-            clashApiSecret: _activeClashApiSecret,
-            onSample: _handleTelemetrySample,
-            onConnections: _handleConnectionsUpdate,
-          );
-        } else if (resolvedCore == VpnCoreType.xray &&
-            xrayPreCoreConfigPath != null) {
-          await _telemetry.start(
-            coreType: VpnCoreType.singBox,
-            controlPort: _xrayTunPreCoreControlPort,
-            clashApiSecret: sessionClashApiSecret,
-            onSample: _handleTelemetrySample,
-            onConnections: _handleConnectionsUpdate,
-          );
-        } else if (resolvedCore == VpnCoreType.amneziaWg) {
-          await _telemetry.start(
-            coreType: VpnCoreType.amneziaWg,
-            controlPort: paths.controlPort,
-            serviceClient: _serviceClient,
-            onSample: _handleTelemetrySample,
-            onConnections: _handleConnectionsUpdate,
-          );
+        if (!svcStatus.running || svcStatus.coreType != resolvedCore.id ||
+            (_runToken != null && svcStatus.runToken != _runToken) ||
+            (resolvedCore == VpnCoreType.amneziaWg
+                ? svcStatus.awgTunnel != 'tros_awg'
+                : svcStatus.pids.length != (plan.bridge ? 2 : 1))) {
+          throw StateError('Windows service returned a different or incomplete session');
         }
+        await connected(svcStatus.pids.firstOrNull, service: svcStatus,
+            rawPort: isRawProfile ? detectRawHttpProxyPort(initialRuntimeProfile.rawConfig, resolvedCore) : null);
         return const _CoreAttemptResult.success();
       } catch (e) {
         final errText = e.toString();
         _log('SERVICE', LogLevel.error, 'Сбой запуска через сервис: $errText');
-        await _teardownActiveCore(forceCheckService: true);
+        await _teardownActiveCore(forceCheckService: !plan.native && !svcHealth!.supportsOwnedRuns);
+        if (_hasOwnedSession) {
+          return _CoreAttemptResult.hardFailure(_serviceStopError, toreDownPrevious: true);
+        }
+        if (cancel?.isCompleted == true) return const _CoreAttemptResult.success();
+        if (plan.native) {
+          final en = effSettings.language == AppLanguage.en;
+          final failure = e is TimeoutException || e is SocketException || e is TlsException
+                  ? (en ? 'Xray TUN did not pass the connection check. Check DNS and server availability.'
+                        : 'Xray TUN не прошёл проверку связи. Проверьте DNS и доступность сервера.')
+                  : (en ? 'Xray TUN could not start. See Logs for details.'
+                        : 'Не удалось запустить Xray TUN. Подробности во вкладке «Логи».');
+          return _CoreAttemptResult.hardFailure(failure, toreDownPrevious: true);
+        }
         // If another network client owns WinTUN 172.19.0.1, switching cores won't help —
         // surface the exact conflict message immediately.
         if (errText.contains('Конфликт WinTUN:') ||
@@ -1908,8 +2087,11 @@ class CoreOrchestrator {
         }
         return _CoreAttemptResult.fallbackEligible(
           'Ошибка сервиса (${resolvedCore.badge}): $errText',
-          toreDownPrevious: true,
+          failure: StartFailure.startup, toreDownPrevious: true,
         );
+      } finally {
+        _nativeCancel = null;
+        if (cancel != null && !cancel.isCompleted) cancel.complete();
       }
     }
 
@@ -1926,10 +2108,7 @@ class CoreOrchestrator {
 
       final int? probePort;
       if (isRawProfile) {
-        probePort = _detectRawHttpProxyPort(
-          initialRuntimeProfile,
-          resolvedCore,
-        );
+        probePort = detectRawHttpProxyPort(initialRuntimeProfile.rawConfig, resolvedCore);
       } else {
         probePort = resolvedCore == VpnCoreType.xray
             ? effSettings.mixedPort + 1
@@ -1958,6 +2137,7 @@ class CoreOrchestrator {
           enableSystemProxy &&
           Platform.isWindows &&
           probePort != null) {
+        _ownsSystemProxy = true;
         await _markDirtyProxy(true);
         await WindowsSystemProxy.enable(httpPort: probePort);
         _log(
@@ -1967,49 +2147,18 @@ class CoreOrchestrator {
         );
       }
 
-      _emit(
-        _state.copyWith(
-          phase: VpnPhase.connected,
-          connectedAt: DateTime.now(),
-          activePid: startResult.pid,
-          downBytesPerSec: 0,
-          upBytesPerSec: 0,
-          speedHistory: const [],
-          activeConnections: const [],
-          totalDownBytes: 0,
-          totalUpBytes: 0,
-          clearError: true,
-        ),
-      );
-
-      _activeControlPort = paths.controlPort;
-      _activeClashApiSecret = isRawProfile ? null : sessionClashApiSecret;
-      _activePool = livePoolCapable ? runtimePool : null;
-      _activeCoreSettings = effSettings;
-      _activeHasExitHop = runtimeChain?.exitHop != null;
-      _activeIsRawProfile = isRawProfile;
-      _activeRawHttpPort = isRawProfile ? probePort : null;
-      _activeHasXrayPreCore = false;
-      await _telemetry.start(
-        coreType: resolvedCore,
-        controlPort: paths.controlPort,
-        clashApiSecret: _activeClashApiSecret,
-        xrayOutboundTags: resolvedCore == VpnCoreType.xray && !isRawProfile
-            ? <String>{
-                runtimeChain?.exitHop != null ? 'chain-exit' : 'proxy',
-                'direct',
-              }
-            : null,
-        onSample: _handleTelemetrySample,
-        onConnections: _handleConnectionsUpdate,
-      );
+      if (connectSequence != _disconnectSequence) {
+        await _teardownActiveCore();
+        return const _CoreAttemptResult.success();
+      }
+      await connected(startResult.pid, rawPort: probePort);
       return const _CoreAttemptResult.success();
     } catch (e) {
       _log('ORCHESTRATOR', LogLevel.error, 'Сбой запуска ${resolvedCore.badge}: $e');
       await _teardownActiveCore();
       return _CoreAttemptResult.fallbackEligible(
         'Ошибка запуска ${resolvedCore.badge}: $e',
-        toreDownPrevious: true,
+        failure: StartFailure.startup, toreDownPrevious: true,
       );
     }
   }
@@ -2072,24 +2221,8 @@ class CoreOrchestrator {
     return null;
   }
 
-  int? _detectRawHttpProxyPort(ServerProfile profile, VpnCoreType core) =>
-      detectRawHttpProxyPort(profile.rawConfig, core);
-
-  List<String> _extractProfileTunSubnets(
-    ServerProfile profile,
-    VpnCoreType core,
-  ) {
-    if (core != VpnCoreType.amneziaWg) return const [];
-    final raw = profile.extraParams['address']?.toString() ?? '';
-    if (raw.isEmpty) return const [];
-    return raw
-        .split(',')
-        .map((e) => e.trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
-  }
-
   Future<TrosServiceStatus> _startViaService({
+    String? nativeSession,
     required VpnCoreType core,
     required CoreRuntimePaths paths,
     required AppSettings settings,
@@ -2100,20 +2233,18 @@ class CoreOrchestrator {
     if (core == VpnCoreType.amneziaWg) {
       return _serviceClient.startCore(
         coreType: 'amneziawg',
+        runToken: _runToken,
         binaryPath: paths.binaryPath!,
         args: const [],
         workingDir: paths.workingDir.path,
+        requireKillSwitch: settings.killSwitch && settings.killSwitchFirewallBlock,
         awgTunnelName: 'tros_awg',
         awgConfigPath: paths.configFilePath,
       );
     }
 
-    final args = switch (core) {
-      VpnCoreType.singBox => ['run', '-c', paths.configFilePath],
-      VpnCoreType.xray => ['run', '-c', paths.configFilePath],
-      VpnCoreType.mihomo => ['-f', paths.configFilePath],
-      VpnCoreType.amneziaWg || VpnCoreType.auto => ['run', '-c', paths.configFilePath],
-    };
+    final args = core == VpnCoreType.mihomo
+        ? ['-f', paths.configFilePath] : ['run', '-c', paths.configFilePath];
 
     final xrayAssetDir = (paths.xrayAssetDir != null &&
             Directory(paths.xrayAssetDir!).existsSync())
@@ -2126,15 +2257,15 @@ class CoreOrchestrator {
     };
 
     // Wait on the port that is GUARANTEED to be open before starting pre-core:
-    // - Xray TUN: internal loopback SOCKS5 bridge (`xrayTunBridgePort`)
+    // - Xray: StatsService for native TUN, SOCKS5 only for the bridge.
     // - sing-box / Mihomo TUN: Clash API `controlPort` (even when local mixedPort is closed!)
     // - Raw profiles: skip readyPort probe because user-supplied ports vary.
     final int readyPort;
     if (isRawProfile) {
       readyPort = 0;
-    } else if (core == VpnCoreType.xray) {
+    } else if (core == VpnCoreType.xray && xrayPreCoreConfigPath != null) {
       readyPort = InboundsHelper.xrayTunBridgePort(settings);
-    } else if (core == VpnCoreType.singBox || core == VpnCoreType.mihomo) {
+    } else if (core == VpnCoreType.singBox || core == VpnCoreType.mihomo || core == VpnCoreType.xray) {
       readyPort = paths.controlPort;
     } else {
       readyPort = 0;
@@ -2154,7 +2285,11 @@ class CoreOrchestrator {
       preCoreDir: xrayPreCoreConfigPath != null ? paths.workingDir.path : null,
       preCoreReadyPort:
           xrayPreCoreConfigPath != null ? _xrayTunPreCoreControlPort : 0,
-      tunInterface: 'tros-tun',
+      nativeSession: nativeSession,
+      runToken: _runToken,
+      strictPrivacy: settings.strictPrivacy,
+      requireKillSwitch: settings.killSwitch && settings.killSwitchFirewallBlock,
+      tunInterface: nativeSession != null ? XrayTunPlan.interfaceName : 'tros-tun',
     );
   }
 
@@ -2167,18 +2302,21 @@ class CoreOrchestrator {
     } catch (_) {}
   }
 
-  Future<void> _ensureServiceIdleAndTunSettled() async {
-    try {
+  Future<void> _ensureServiceIdleAndTunSettled({required bool legacy}) async {
+    if (legacy) {
       final health = await _serviceClient.checkHealth();
       if (health.reachable && health.running) {
+        if (health.supportsOwnedRuns || health.nativeSession.isNotEmpty || health.runToken.isNotEmpty) {
+          throw StateError(_serviceStopError);
+        }
         _log(
           'SERVICE',
           LogLevel.info,
           'Остановка предыдущего процесса в TrosVpnService (${health.coreType}) перед запуском туннеля...',
         );
-        await _stopServiceCoreAndWait();
+        if (!await _stopServiceCoreAndWait()) throw StateError(_serviceStopError);
       }
-    } catch (_) {}
+    }
 
     final lastStop = _lastPrivilegedStopAt;
     if (lastStop != null && winTunSettleDelay > Duration.zero) {
@@ -2189,12 +2327,35 @@ class CoreOrchestrator {
     }
   }
 
-  Future<void> _stopServiceCoreAndWait() async {
+  String get _serviceStopError => _serviceLanguage == AppLanguage.en
+      ? 'Could not confirm tunnel shutdown. Check the Windows service and retry.'
+      : 'Не удалось подтвердить остановку туннеля. Проверьте службу Windows и повторите попытку.';
+
+  Future<bool> _releaseServiceSession() async {
+    final session = _nativeSession;
+    if (!_hasOwnedSession) return true;
+    if (!await _stopServiceCoreAndWait(session: session, pid: _nativePid, runToken: _runToken)) {
+      _log('SERVICE', LogLevel.error, _serviceStopError);
+      return false;
+    }
+    _nativeSession = null;
+    _runToken = null;
+    _nativePid = null;
+    return true;
+  }
+
+  Future<bool> _stopServiceCoreAndWait({String? session, int? pid, String? runToken}) async {
+    bool released(TrosServiceStatus status) => status.reachable &&
+        (!status.running || (runToken != null && status.runToken != runToken) || (session != null &&
+            (status.nativeSession != session ||
+                (pid != null && !status.pids.contains(pid)))));
     var stoppedOk = false;
     for (var attempt = 0; attempt < 2; attempt++) {
       try {
-        final st = await _serviceClient.stopCore();
-        if (!st.running) {
+        final st = session == null
+            ? await _serviceClient.stopCore(runToken: runToken)
+            : await _serviceClient.stopNativeXray(session, pid);
+        if (released(st)) {
           stoppedOk = true;
           break;
         }
@@ -2214,7 +2375,11 @@ class CoreOrchestrator {
       for (var i = 0; i < 12; i++) {
         try {
           final st = await _serviceClient.checkHealth();
-          if (!st.reachable || !st.running) break;
+          if (released(st)) {
+            stoppedOk = true;
+            break;
+          }
+          if (!st.reachable || session != null || runToken != null) break;
         } catch (_) {
           break;
         }
@@ -2222,6 +2387,7 @@ class CoreOrchestrator {
       }
     }
     _lastPrivilegedStopAt = DateTime.now();
+    return stoppedOk;
   }
 
   Future<TrosServiceStatus> _verifyLegacyServiceTunStart({
@@ -2293,6 +2459,7 @@ class CoreOrchestrator {
   }
 
   Future<void> disconnect({bool forceCheckService = false}) {
+    _cancelNativeStart();
     return _enqueue(() async {
       if (!forceCheckService &&
           _state.phase == VpnPhase.disconnected &&
@@ -2315,6 +2482,10 @@ class CoreOrchestrator {
       }
 
       await _teardownActiveCore(forceCheckService: forceCheckService);
+      if (_hasOwnedSession) {
+        _emit(VpnRuntimeState(phase: VpnPhase.error, errorMessage: _serviceStopError));
+        return;
+      }
 
       if (!wasDisconnected) {
         _emit(const VpnRuntimeState(phase: VpnPhase.disconnected));
@@ -2323,47 +2494,124 @@ class CoreOrchestrator {
     });
   }
 
+  // A working adapter and process cannot prove that the remote server is
+  // responding. Recheck with the same bound DNS + authenticated TLS probe.
+  void _watchStrictTunnel(AppSettings settings) {
+    _stopStrictProbe();
+    final session = _nativeSession;
+    if (session == null) return;
+    var failures = 0;
+    _strictProbeTimer = Timer.periodic(strictProbeInterval, (timer) async {
+      if (_strictProbeCancel != null || _state.phase != VpnPhase.connected) return;
+      final cancelled = Completer<void>();
+      _strictProbeCancel = cancelled;
+      try {
+        await tunProbe(settings.connectionTestUrl, cancelled.future)
+            .timeout(const Duration(seconds: 9));
+        failures = 0;
+      } catch (_) {
+        if (!timer.isActive || ++failures < 2) return;
+        await _enqueue(() async {
+          if (!timer.isActive || session != _nativeSession ||
+              _state.phase != VpnPhase.connected) {
+            return;
+          }
+          final reason = settings.language == AppLanguage.en
+              ? 'The tunnel failed two DNS/TLS checks. Check the server and DNS.'
+              : 'Туннель дважды не прошёл проверку DNS и TLS. Проверьте сервер и DNS.';
+          await _teardownActiveCore();
+          _log('XRAY', LogLevel.error, reason);
+          _emit(VpnRuntimeState(phase: VpnPhase.error, errorMessage: reason));
+        });
+      } finally {
+        if (!cancelled.isCompleted) cancelled.complete();
+        if (identical(cancelled, _strictProbeCancel)) _strictProbeCancel = null;
+      }
+    });
+  }
+
+  void _stopStrictProbe() {
+    _strictProbeTimer?.cancel();
+    _strictProbeTimer = null;
+    _strictProbeCancel?.complete();
+    _strictProbeCancel = null;
+  }
+
   /// Polls service logs + live crash status (1s while visible, 4s while hidden in tray).
   void _startServicePolling() {
     _servicePollTimer?.cancel();
     final interval = _uiVisible
         ? const Duration(seconds: 1)
         : const Duration(seconds: 4);
-    _servicePollTimer = Timer.periodic(interval, (_) async {
+    _servicePollTimer = Timer.periodic(interval, (timer) async {
       if (!_usingPrivilegedService || _servicePollInFlight) return;
       _servicePollInFlight = true;
       try {
         final poll = await _serviceClient.pollLogsAndStatus(_lastServiceLogSeq);
-        for (final r in poll.logs) {
-          if (r.seq > _lastServiceLogSeq) _lastServiceLogSeq = r.seq;
-          _log(
-            r.source,
-            LogEntry.inferLevel(r.message, fallback: LogLevel.info),
-            r.message,
-          );
+        if (!timer.isActive || !_usingPrivilegedService) return;
+        var st = poll.status;
+        if (_state.phase != VpnPhase.connected) return;
+        final session = _nativeSession;
+        final protected = _activeCoreSettings?.killSwitch == true &&
+            _activeCoreSettings?.killSwitchFirewallBlock == true;
+        if (st == null) {
+          if (++_missingServiceStatus < 3) return;
+          st = await _serviceClient.checkHealth();
+          if (!timer.isActive) return;
         }
-        final st = poll.status;
-        if (st != null &&
-            !st.running &&
-            _usingPrivilegedService &&
-            _state.phase == VpnPhase.connected) {
-          final reason = st.lastError.isNotEmpty
-              ? st.lastError
-              : 'Фоновое ядро сервиса остановилось неожиданно.';
+        _missingServiceStatus = 0;
+        final lostProtection = protected && (!st.hasWfpFilters || !st.protectionVerified);
+        final sameCore = st.running && st.coreType == _state.activeCore?.id;
+        final ownsProcess = sameCore && (_state.activeCore == VpnCoreType.amneziaWg
+            ? st.awgTunnel == 'tros_awg'
+            : st.pids.isNotEmpty && st.pids.first == _state.activePid);
+        final matches = session != null
+            ? st.matchesNativeSession(session, _nativePid, protection: protected,
+                strict: _activeCoreSettings?.strictPrivacy == true)
+            : ownsProcess && !st.nativeXrayTun && st.runToken == (_runToken ?? '') &&
+                (_state.activeCore != VpnCoreType.xray || st.pids.length == 2);
+        if (matches) {
+          for (final r in poll.logs) {
+            if (r.seq > _lastServiceLogSeq) _lastServiceLogSeq = r.seq;
+            _log(
+              r.source,
+              LogEntry.inferLevel(r.message, fallback: LogLevel.info),
+              r.message,
+            );
+          }
+          if (!lostProtection) return;
+        }
+        final stopUnprotected = lostProtection && matches;
+        final reason = lostProtection
+            ? (_activeCoreSettings?.language == AppLanguage.en
+                ? 'Windows could not confirm Kill Switch protection.'
+                : 'Windows не подтвердила защиту Kill Switch.')
+            : st.lastError.isNotEmpty
+            ? st.lastError
+            : session != null
+                ? (_activeCoreSettings?.language == AppLanguage.en
+                    ? 'Could not confirm the active Xray TUN session.'
+                    : 'Не удалось подтвердить активную сессию Xray TUN.')
+                : 'Фоновое ядро сервиса остановилось неожиданно.';
+        await _enqueue(() async {
+          // A disconnect, reconnect or tray transition may have won the race.
+          if (!timer.isActive || _state.phase != VpnPhase.connected) return;
           _log('SERVICE', LogLevel.error, reason);
-          _usingPrivilegedService = false;
-          _servicePollTimer?.cancel();
-          _servicePollTimer = null;
-          await _telemetry.stop();
+          // Guarded stops can safely race a replacement. Never issue an
+          // unqualified legacy stop after losing process ownership.
+          if (!stopUnprotected) _usingPrivilegedService = false;
           _emit(VpnRuntimeState(phase: VpnPhase.error, errorMessage: reason));
-        }
+          await _teardownActiveCore();
+        });
       } finally {
         _servicePollInFlight = false;
       }
     });
   }
 
-  void _handleTelemetrySample(int downBps, int upBps) {
+  void _handleTelemetrySample(TrafficInterval interval) {
+    final downBps = interval.downRate;
+    final upBps = interval.upRate;
     if (_state.phase != VpnPhase.connected) return;
     final nextHistory = [
       ..._state.speedHistory,
@@ -2377,8 +2625,8 @@ class CoreOrchestrator {
       _state.copyWith(
         downBytesPerSec: downBps,
         upBytesPerSec: upBps,
-        totalDownBytes: _state.totalDownBytes + downBps,
-        totalUpBytes: _state.totalUpBytes + upBps,
+        totalDownBytes: _state.totalDownBytes + interval.downloaded,
+        totalUpBytes: _state.totalUpBytes + interval.uploaded,
         speedHistory: trimmed,
       ),
     );
@@ -2391,34 +2639,38 @@ class CoreOrchestrator {
 
   Future<void> _teardownActiveCore({bool forceCheckService = false}) async {
     _intentionalStop = true;
+    _stopStrictProbe();
     _activeClashApiSecret = null;
+    _activeControlPort = AppSettings.defaultClashApiPort;
     _activePool = null;
     _activeCoreSettings = null;
+    _diagnosticPeer = null;
     _activeHasExitHop = false;
     _activeIsRawProfile = false;
     _activeRawHttpPort = null;
-    _activeHasXrayPreCore = false;
-    _activeTunSubnets = const [];
-    _activeTunInterface = null;
-    _activeKillSwitchEndpoints = const [];
     _servicePollTimer?.cancel();
     _servicePollTimer = null;
     await _telemetry.stop();
 
-    if (_usingPrivilegedService) {
+    if (_hasOwnedSession) {
+      _usingPrivilegedService = false;
+      await _releaseServiceSession();
+    } else if (_usingPrivilegedService) {
       _usingPrivilegedService = false;
       await _stopServiceCoreAndWait();
     } else if (forceCheckService && Platform.isWindows) {
       try {
         final health = await _serviceClient.checkHealth();
-        if (health.reachable && health.running) {
+        if (health.reachable && health.running && !health.supportsOwnedRuns &&
+            health.nativeSession.isEmpty && health.runToken.isEmpty) {
           await _stopServiceCoreAndWait();
         }
       } catch (_) {}
     }
 
-    if (enableSystemProxy && Platform.isWindows) {
+    if (_ownsSystemProxy) {
       await WindowsSystemProxy.disable();
+      _ownsSystemProxy = false;
       await _markDirtyProxy(false);
     }
 
@@ -2429,7 +2681,7 @@ class CoreOrchestrator {
     for (var attempt = 0; attempt < 15; attempt++) {
       int? busyPort;
       for (final port in ports) {
-        if (!await _isPortFree(port)) {
+        if (!await isPortFree(port)) {
           busyPort = port;
           break;
         }
@@ -2438,12 +2690,12 @@ class CoreOrchestrator {
       await Future<void>.delayed(const Duration(milliseconds: 200));
     }
     for (final port in ports) {
-      if (!await _isPortFree(port)) return port;
+      if (!await isPortFree(port)) return port;
     }
     return null;
   }
 
-  Future<bool> _isPortFree(int port) async {
+  static Future<bool> _checkLoopbackPort(int port) async {
     try {
       final server = await ServerSocket.bind(
         InternetAddress.loopbackIPv4,
@@ -2544,13 +2796,7 @@ class CoreOrchestrator {
       if (port == settings.mixedPort || port == settings.mixedPort + 1) {
         return false;
       }
-      try {
-        final s = await ServerSocket.bind(InternetAddress.loopbackIPv4, port);
-        await s.close();
-        return true;
-      } catch (_) {
-        return false;
-      }
+      return isPortFree(port);
     }
 
     if (await isFree(desired)) return desired;
@@ -2664,7 +2910,15 @@ class CoreOrchestrator {
     );
   }
 
+  void _cancelNativeStart() {
+    _disconnectSequence++;
+    final cancel = _nativeCancel;
+    if (cancel != null && !cancel.isCompleted) cancel.complete();
+  }
+
   Future<void> dispose() async {
+    _cancelNativeStart();
+    await _transitionLock;
     _servicePollTimer?.cancel();
     await _outSub?.cancel();
     await _errSub?.cancel();
@@ -2679,6 +2933,7 @@ class CoreOrchestrator {
 class _CoreAttemptResult {
   const _CoreAttemptResult.success()
       : succeeded = true,
+        failure = null,
         fallbackEligible = false,
         toreDownPrevious = false,
         errorMessage = '';
@@ -2687,14 +2942,17 @@ class _CoreAttemptResult {
     this.errorMessage, {
     this.toreDownPrevious = false,
   })  : succeeded = false,
+        failure = null,
         fallbackEligible = false;
 
   const _CoreAttemptResult.fallbackEligible(
     this.errorMessage, {
+    required this.failure,
     required this.toreDownPrevious,
   })  : succeeded = false,
         fallbackEligible = true;
 
+  final StartFailure? failure;
   final bool succeeded;
   final bool fallbackEligible;
   final bool toreDownPrevious;

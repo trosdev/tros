@@ -6,6 +6,7 @@ import 'server_profile.dart';
 import 'tls_tricks_config.dart';
 import 'vpn_core_type.dart';
 import 'vpn_protocol.dart';
+import 'xray_tun_plan.dart';
 
 /// Deterministic, zero-I/O result of automatic core selection.
 class CoreResolution {
@@ -138,6 +139,16 @@ class CoreSelectionEngine {
         reason: raw == VpnCoreType.mihomo
             ? 'Clash/Mihomo YAML-профиль → Mihomo'
             : 'Raw-конфиг привязан к ${raw.displayName}',
+      );
+    }
+
+    // A native VLESS/REALITY request must surface a missing Xray in setup,
+    // even when sing-box is the only installed core or a pool prefers it.
+    if (XrayTunPlan.explicitlyRequested(profile, settings)) {
+      return CoreResolution(
+        primaryCore: VpnCoreType.xray,
+        isDebugOverride: settings.globalCore == VpnCoreType.xray,
+        reason: 'Xray Native TUN',
       );
     }
 

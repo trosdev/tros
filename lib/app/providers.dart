@@ -35,6 +35,7 @@ import '../domain/models/subscription.dart';
 import '../domain/models/tls_tricks_config.dart';
 import '../domain/models/vpn_core_type.dart';
 import '../domain/models/vpn_protocol.dart';
+import '../domain/models/xray_tun_plan.dart';
 import '../engine/contracts/core_adapter.dart';
 import '../engine/orchestrator/core_orchestrator.dart';
 import '../engine/platform/windows/windows_autostart.dart';
@@ -93,12 +94,17 @@ class TrosAppState {
   bool get canUseInstalled =>
       setupPlan.ready &&
       (!settings.killSwitch || !settings.killSwitchFirewallBlock ||
-          serviceStatus.killSwitch);
+          serviceStatus.hasWfpFilters);
 
-  bool get setupPending => setupGate == SetupGate.skipped && !canUseInstalled;
+  bool get setupPending => setupGate == SetupGate.skipped &&
+      !setupPlan.xrayBlocked && !canUseInstalled;
 
-  bool get needsWintun => settings.effectiveForCore.connectionMode == ConnectionMode.tun &&
-      coreBinaries.any((b) => b.coreType == VpnCoreType.mihomo &&
+  bool needsWintunFor(VpnCoreType core) =>
+      settings.effectiveForCore.connectionMode == ConnectionMode.tun &&
+      (core == VpnCoreType.mihomo ||
+          (core == VpnCoreType.xray && setupPlan.nativeXray)) &&
+      coreBinaries.any((b) => b.coreType == core &&
+          (core != VpnCoreType.xray || XrayTunPlan.supportedVersion(b.versionText)) &&
           b.missingWintun && b.versionText != null && b.isInstalled &&
           p.windows.equals(p.windows.dirname(b.resolvedPath!),
               CoreOrchestrator.trustedServiceCoresDirectory()));
@@ -106,27 +112,41 @@ class TrosAppState {
   bool get connectionAllowed =>
       initialized && !settingUp &&
       (setupGate == SetupGate.ready ||
-          (setupGate == SetupGate.skipped && canUseInstalled));
+          (setupGate == SetupGate.skipped && (canUseInstalled || setupPlan.xrayBlocked)));
 
   WindowsSetupPlan get setupPlan {
     final tun = settings.effectiveForCore.connectionMode == ConnectionMode.tun;
     final profile = selectedProfile;
+    final selection = profile == null ? null : _resolveProfile(profile);
+    final plan = selection?.plan;
+    final native = plan?.native == true;
     return WindowsSetupPlan(
       tun: tun,
-      resolution: profile == null ? null : resolveCoreFor(profile),
+      resolution: selection?.resolution,
+      nativeXray: native,
+      xrayBlocked: plan?.blocked == true,
       registered: serviceRegistered,
       installed: {
         if (serviceRegistered && serviceStatus.reachable && serviceStatus.elevated &&
-            serviceStatus.version.isNotEmpty)
+            serviceStatus.version.isNotEmpty &&
+            (!(native || settings.killSwitch && settings.killSwitchFirewallBlock) ||
+                serviceStatus.supportsNativeXrayTun))
           SetupPart.service,
         for (final binary in coreBinaries)
           if (binary.isInstalled && binary.versionText != null &&
+              (!native || binary.coreType != VpnCoreType.xray || binary.readyForNativeXray) &&
               (!(tun || binary.coreType == VpnCoreType.amneziaWg) ||
                   binary.readyForService))
             SetupPart.forEngine(binary.coreType),
       },
     );
   }
+
+  XrayTunPlan? get selectedXrayPlan {
+    final profile = selectedProfile;
+    return profile == null ? null : _resolveProfile(profile).plan;
+  }
+
   final AppSettings settings;
   final List<ServerProfile> profiles;
   final List<Subscription> subscriptions;
@@ -181,6 +201,11 @@ class TrosAppState {
   CoreResolution resolveCoreFor(
     ServerProfile profile, {
     bool includeAutoSelectPool = true,
+  }) => _resolveProfile(profile, includeAutoSelectPool: includeAutoSelectPool).resolution;
+
+  ({CoreResolution resolution, XrayTunPlan? plan}) _resolveProfile(
+    ServerProfile profile, {
+    bool includeAutoSelectPool = true,
   }) {
     final installed = coreBinaries.isEmpty ? null : installedCoreSet;
     final chain = ChainResolver.resolveForCoreSelection(
@@ -206,14 +231,28 @@ class TrosAppState {
             warpAccount: warpAccount,
           )
         : null;
-    return CoreSelectionEngine.resolve(
+    final resolution = CoreSelectionEngine.resolve(
       profile: profile,
       settings: settings,
       rules: rules,
       chain: chain,
       installedCores: installed,
       multiNodeAutoSelect: pool != null && pool.isMultiNode,
+      // The resolver already filtered out incompatible Spread candidates.
+      hasSpreadCandidatesForMihomo: pool == null || pool.resolvedCore == VpnCoreType.mihomo,
     );
+    final effective = settings.effectiveForCore;
+    final plan = settings.strictPrivacy || resolution.primaryCore == VpnCoreType.xray &&
+            effective.connectionMode == ConnectionMode.tun
+        ? XrayTunPlan.resolve(
+            core: resolution.primaryCore, profile: profile, settings: effective,
+            rules: settings.effectiveRulesForCore(rules),
+            hasChainOrPool: pool?.isMultiNode == true || chain.isNotEmpty,
+            nativeInstalled: serviceStatus.supportsNativeXrayTun &&
+                coreBinaries.any((b) => b.readyForNativeXray),
+          )
+        : null;
+    return (resolution: resolution, plan: plan);
   }
 
   TrosAppState copyWith({
@@ -305,10 +344,11 @@ class TrosController extends Notifier<TrosAppState> {
   CancelToken? _coreDownload;
   late final CoreOrchestrator _orchestrator;
   final _telemetry = CoreTelemetryClient(connectionsVisible: false);
+  Timer? _idleProtectionTimer;
   Timer? _subAutoUpdateTimer;
   Timer? _autoSelectTimer;
   Timer? _autoSelectInitialTimer;
-  bool _autoSelectInFlight = false;
+  int? _autoSelectInFlight;
   bool _exitingForUpdate = false;
   bool _connectAfterSetup = false;
   int _autoSelectConsecutiveFails = 0;
@@ -332,6 +372,10 @@ class TrosController extends Notifier<TrosAppState> {
           cancelLeakCheck();
         }
         state = state.copyWith(runtime: nextRuntime);
+        if (state.initialized && state.settings.killSwitch &&
+            prevPhase != nextRuntime.phase && !nextRuntime.phase.isBusy) {
+          unawaited(refreshServiceStatus());
+        }
         if (!nextRuntime.phase.isActive ||
             (prevActiveId != null &&
                 nextRuntime.activeProfileId != prevActiveId)) {
@@ -352,6 +396,7 @@ class TrosController extends Notifier<TrosAppState> {
       cancelLeakCheck();
       cancelCoreDownload();
       _subAutoUpdateTimer?.cancel();
+      _idleProtectionTimer?.cancel();
       _stopAutoSelectLoop();
       _cancelActiveTunnelSpeedTest(resetState: false);
       unawaited(_orchestrator.dispose());
@@ -379,10 +424,16 @@ class TrosController extends Notifier<TrosAppState> {
     await _start();
   }
 
+  String? get diagnosticTestUrl => _orchestrator.diagnosticTestUrl;
+  Future<Map<String, dynamic>?> readNetworkMetrics() => _orchestrator.readNetworkMetrics();
+
   void setUiVisible(bool visible) {
     if (state.uiVisible == visible) return;
     state = state.copyWith(uiVisible: visible);
     _orchestrator.setUiVisible(visible);
+    if (visible && state.initialized && state.settings.killSwitch) {
+      unawaited(refreshServiceStatus());
+    }
   }
 
   Future<void> _bootstrap() async {
@@ -469,7 +520,7 @@ class TrosController extends Notifier<TrosAppState> {
     final warpAccount = await WarpService.loadAccount();
 
     // Strict Kill Switch re-arm on app launch if left enabled from previous session.
-    if (strict && svcStatus.reachable && !svcStatus.killSwitch) {
+    if (strict && svcStatus.reachable && !svcStatus.hasWfpFilters) {
       try {
         svcStatus = await _orchestrator.setKillSwitch(
           enabled: true,
@@ -501,12 +552,25 @@ class TrosController extends Notifier<TrosAppState> {
     final restored = resumeAfterUpdate ?? settings.autoConnect;
     // Older versions remembered the entire automatic bundle, including
     // optional engines. That list must never prevent a working connection.
-    final showSetup = Platform.isWindows && !snapshot.setupPlan.ready;
+    final showSetup = Platform.isWindows && snapshot.setupPlan.needsSetup;
     _connectAfterSetup = showSetup && restored && snapshot.selectedProfile != null;
     state = snapshot.copyWith(
       setupGate: showSetup ? SetupGate.choose : SetupGate.ready,
     );
 
+    // Connected sessions already poll the service through the orchestrator.
+    // While disconnected the protection banner must still reflect service loss.
+    _idleProtectionTimer?.cancel();
+    if (Platform.isWindows) {
+      _idleProtectionTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+        if (!ref.mounted || !state.uiVisible || !state.settings.killSwitch ||
+            !state.settings.killSwitchFirewallBlock || state.runtime.phase.isActive ||
+            state.runtime.phase.isBusy || state.settingUp || _exitingForUpdate) {
+          return;
+        }
+        unawaited(refreshServiceStatus());
+      });
+    }
     _subAutoUpdateTimer?.cancel();
     _subAutoUpdateTimer = Timer.periodic(const Duration(minutes: 30), (_) {
       unawaited(_checkDueSubscriptionUpdates());
@@ -519,7 +583,7 @@ class TrosController extends Notifier<TrosAppState> {
         state.selectedProfile != null) {
       if (resumeAfterUpdate != null &&
           strict &&
-          (!svcStatus.reachable || !svcStatus.killSwitch)) {
+          !svcStatus.hasWfpFilters) {
         _appendLog(
           'KILLSWITCH',
           LogLevel.error,
@@ -604,7 +668,9 @@ class TrosController extends Notifier<TrosAppState> {
         },
         install: (part) async {
           if (part == SetupPart.service) {
-            await _setupService();
+            await _setupService(reinstall: (state.setupPlan.nativeXray ||
+                state.settings.killSwitch && state.settings.killSwitchFirewallBlock) &&
+                state.serviceRegistered && !state.serviceStatus.supportsNativeXrayTun);
             return;
           }
           final issue = await downloadOrUpdateCore(part.engine!, refresh: false);
@@ -618,11 +684,11 @@ class TrosController extends Notifier<TrosAppState> {
       );
       final settings = state.settings;
       if (settings.killSwitch && settings.killSwitchFirewallBlock &&
-          !state.serviceStatus.killSwitch) {
+          !state.serviceStatus.hasWfpFilters) {
         try {
           final status = await _orchestrator.setKillSwitch(enabled: true, settings: settings);
           state = state.copyWith(serviceStatus: status);
-          if (!status.killSwitch) throw StateError('No filters');
+          if (!status.hasWfpFilters) throw StateError('No filters');
         } catch (_) {
           throw const SetupFailure(SetupIssue.protection);
         }
@@ -680,7 +746,8 @@ class TrosController extends Notifier<TrosAppState> {
     final token = _coreDownload = CancelToken();
     Timer? deadline;
     var timedOut = false;
-    final wintunOnly = coreType == VpnCoreType.mihomo && state.needsWintun;
+    final wintunOnly = state.needsWintunFor(coreType);
+    final nativeXray = coreType == VpnCoreType.xray && state.setupPlan.nativeXray;
     state = state.copyWith(downloadingCore: coreType);
     try {
       // P1.9: Stop active core if we are updating the currently running binary,
@@ -689,6 +756,7 @@ class TrosController extends Notifier<TrosAppState> {
           (state.runtime.activeCore == coreType ||
               (coreType == VpnCoreType.singBox &&
                   state.runtime.activeCore == VpnCoreType.xray &&
+                  !state.runtime.nativeXrayTun &&
                   state.runtime.activeMode == ConnectionMode.tun));
       if (isReplacingActiveCore) {
         await disconnect();
@@ -715,6 +783,19 @@ class TrosController extends Notifier<TrosAppState> {
           LogLevel.info,
           '${wintunOnly ? 'Wintun' : coreType.badge} обновлено до ${res.versionTag} (${res.installedPath}).',
         );
+        if (nativeXray && !wintunOnly &&
+            !await CoreDownloaderService.hasNativeWintun(res.installedPath)) {
+          if (token.isCancelled) return SetupIssue.cancelled;
+          try {
+            await _orchestrator.installCoreViaService(
+              coreType, wintunOnly: true, cancelled: token.whenCancel,
+            );
+          } catch (_) {
+            if (token.isCancelled) return SetupIssue.cancelled;
+            if (refresh) await refreshCoreBinaries();
+            return SetupIssue.wintun;
+          }
+        }
         if (coreType == VpnCoreType.mihomo && !wintunOnly &&
             state.settings.effectiveForCore.connectionMode == ConnectionMode.tun &&
             res.wintunPath.isEmpty) {
@@ -764,7 +845,13 @@ class TrosController extends Notifier<TrosAppState> {
   }
 
   Future<void> refreshServiceStatus() async {
+    final session = state.runtime.sessionKey;
+    final settings = state.settings;
     final svcStatus = await _orchestrator.checkServiceStatus();
+    if (!ref.mounted || state.runtime.sessionKey != session ||
+        !identical(settings, state.settings)) {
+      return;
+    }
     state = state.copyWith(
       serviceStatus: svcStatus,
       serviceRegistered: WindowsServiceClient.registeredAt(
@@ -792,7 +879,7 @@ class TrosController extends Notifier<TrosAppState> {
       state = state.copyWith(isCheckingFirewall: false);
       return FirewallCheckSnapshot(
         serviceReachable: state.serviceStatus.reachable,
-        serviceKillSwitchActive: state.serviceStatus.killSwitch,
+        serviceKillSwitchActive: state.serviceStatus.hasWfpFilters,
         osOutboundBlocked: false,
         trosRulesDetected: false,
         serviceVersion: state.serviceStatus.version,
@@ -876,14 +963,14 @@ class TrosController extends Notifier<TrosAppState> {
     }
   }
 
-  /// Clean teardown when completely exiting `tros`: closes the tunnel and
-  /// releases Windows Firewall Kill Switch block so internet is restored.
+  /// Ordinary exit releases the block. Strict privacy requires an explicit
+  /// opt-out, including when a user quits the tray process.
   Future<void> prepareForAppExit() async {
     _stopAutoSelectLoop();
     try {
       await _orchestrator.disconnect(forceCheckService: true);
     } catch (_) {}
-    if (Platform.isWindows) {
+    if (Platform.isWindows && !state.settings.strictPrivacy) {
       try {
         final health = await _orchestrator.checkServiceStatus();
         if (health.reachable && health.killSwitch) {
@@ -899,6 +986,11 @@ class TrosController extends Notifier<TrosAppState> {
   /// Unlike normal exit, installation must not proceed on a best-effort stop.
   /// Only called after UAC and a second check of the user's hold-to-stop policy.
   Future<void> prepareForUpdate({required void Function() confirmSession}) async {
+    if (state.settings.strictPrivacy) {
+      throw StateError(state.settings.language == AppLanguage.en
+          ? 'Leave Strict privacy before installing an update.'
+          : 'Отключите строгую приватность перед установкой обновления.');
+    }
     final before = await _orchestrator.checkServiceStatus();
     confirmSession();
     if (!before.reachable && (state.serviceStatus.reachable ||
@@ -930,13 +1022,13 @@ class TrosController extends Notifier<TrosAppState> {
     var status = await _orchestrator.checkServiceStatus();
     final strict = settings.killSwitch && settings.killSwitchFirewallBlock;
     try {
-      if (strict && status.reachable && !status.killSwitch) {
+      if (strict && status.reachable && !status.hasWfpFilters) {
         status = await _orchestrator.setKillSwitch(enabled: true, settings: settings);
       }
     } finally {
       state = state.copyWith(serviceStatus: status);
     }
-    if (strict && (!status.reachable || !status.killSwitch)) {
+    if (strict && !status.hasWfpFilters) {
       throw StateError('Cannot confirm filter recovery');
     }
     if (resume && !status.running && !state.runtime.phase.isBusy &&
@@ -1071,6 +1163,7 @@ class TrosController extends Notifier<TrosAppState> {
       autoSelectPool: pool,
       installedCores:
           state.coreBinaries.isEmpty ? null : _installedCoreSet(),
+      nativeServiceReady: state.serviceStatus.supportsNativeXrayTun,
     );
   }
 
@@ -1366,6 +1459,7 @@ class TrosController extends Notifier<TrosAppState> {
   }) async {
     if (_exitingForUpdate || !state.connectionAllowed) return;
     _stopAutoSelectLoop();
+    final generation = _autoSelectGeneration;
     final pool = _resolveAutoSelectPool(
       profile,
       settings,
@@ -1390,7 +1484,15 @@ class TrosController extends Notifier<TrosAppState> {
                 .firstOrNull ??
             profile)
         : profile;
-    final chain = await _prepareChainForConnect(chainTarget, settings);
+    // Native TUN deliberately rejects chains before any WARP registration.
+    final chain = XrayTunPlan.explicitlyRequested(profile, settings)
+        ? const ChainContext()
+        : await _prepareChainForConnect(chainTarget, settings);
+    // A user disconnect or newer selection wins over delayed chain preparation.
+    if (!ref.mounted || generation != _autoSelectGeneration ||
+        _exitingForUpdate || !state.connectionAllowed) {
+      return;
+    }
 
     await _orchestrator.connect(
       profile: profile,
@@ -1400,7 +1502,8 @@ class TrosController extends Notifier<TrosAppState> {
       autoSelectPool: pool,
     );
 
-    if (state.runtime.phase.isActive &&
+    if (ref.mounted && generation == _autoSelectGeneration &&
+        state.runtime.phase.isActive &&
         !settings.autoSelectManualOverride &&
         pool != null &&
         pool.isMultiNode) {
@@ -1415,7 +1518,7 @@ class TrosController extends Notifier<TrosAppState> {
     required bool isInitialRound,
     bool logManualPing = false,
   }) async {
-    if (_autoSelectInFlight ||
+    if (_autoSelectInFlight == generation ||
         generation != _autoSelectGeneration ||
         !state.runtime.phase.isActive ||
         state.settings.autoSelectManualOverride) {
@@ -1430,7 +1533,7 @@ class TrosController extends Notifier<TrosAppState> {
             : null);
     if (pool == null || !pool.isMultiNode) return;
 
-    _autoSelectInFlight = true;
+    _autoSelectInFlight = generation;
     _orchestrator.updateLiveAutoSelectTelemetry(isProbing: true);
 
     try {
@@ -1457,6 +1560,7 @@ class TrosController extends Notifier<TrosAppState> {
         }
         final runtimeCandidates =
             await _resolveProfilesForMeasurement(pool.candidates);
+        if (!ref.mounted || generation != _autoSelectGeneration) return;
         final runtimePool = pool.copyWith(candidates: runtimeCandidates);
         final activeTunRunning = state.runtime.phase.isActive &&
             (state.runtime.activeMode == ConnectionMode.tun ||
@@ -1470,7 +1574,7 @@ class TrosController extends Notifier<TrosAppState> {
         );
       }
 
-      if (generation != _autoSelectGeneration ||
+      if (!ref.mounted || generation != _autoSelectGeneration ||
           !state.runtime.phase.isActive ||
           state.settings.autoSelectManualOverride) {
         return;
@@ -1547,7 +1651,7 @@ class TrosController extends Notifier<TrosAppState> {
             latencyMs: decision.winnerMetrics?.latencyMs,
             jitterMs: decision.winnerMetrics?.jitterMs,
           );
-          _orchestrator.updateLiveAutoSelectTelemetry(isProbing: false);
+          if (!ref.mounted || generation != _autoSelectGeneration) return;
           if (switched) {
             _autoSelectConsecutiveFails = 0;
             _appendLog(
@@ -1604,18 +1708,23 @@ class TrosController extends Notifier<TrosAppState> {
         }
       }
     } catch (e) {
-      _orchestrator.updateLiveAutoSelectTelemetry(isProbing: false);
-      _appendLog('AUTO-SELECT', LogLevel.warn, 'Ошибка фоновой проверки: $e');
+      if (ref.mounted && generation == _autoSelectGeneration) {
+        _appendLog('AUTO-SELECT', LogLevel.warn, 'Ошибка фоновой проверки: $e');
+      }
     } finally {
-      _autoSelectInFlight = false;
-      if (state.runtime.isAutoSelectProbing) {
-        _orchestrator.updateLiveAutoSelectTelemetry(isProbing: false);
+      if (_autoSelectInFlight == generation) {
+        _autoSelectInFlight = null;
+        if (ref.mounted && state.runtime.isAutoSelectProbing) {
+          _orchestrator.updateLiveAutoSelectTelemetry(isProbing: false);
+        }
       }
     }
   }
 
   /// Selects an Auto Select goal (clears manual pin, matching Hiddify 6.0).
   Future<void> selectAutoSelectGoal(AutoSelectGoal goal) async {
+    _stopAutoSelectLoop();
+    final generation = _autoSelectGeneration;
     final prev = state.settings;
     final next = prev.copyWith(
       autoSelectGoal: goal,
@@ -1623,6 +1732,7 @@ class TrosController extends Notifier<TrosAppState> {
     );
     state = state.copyWith(settings: next);
     await _storage.saveSettings(next);
+    if (!ref.mounted || generation != _autoSelectGeneration) return;
 
     _appendLog(
       'AUTO-SELECT',
@@ -1658,6 +1768,7 @@ class TrosController extends Notifier<TrosAppState> {
               state.runtime.activeProfileId ?? desiredPool.initialProfileId,
           spreadIds: desiredPool.spreadMemberIds,
         );
+        if (!ref.mounted || generation != _autoSelectGeneration) return;
       }
       _startAutoSelectLoop(runInitialSoon: false);
       unawaited(
@@ -1740,7 +1851,7 @@ class TrosController extends Notifier<TrosAppState> {
 
     // A profile may have been imported, or TUN enabled, after a minimal
     // manual installation. Guide the user back before starting a core.
-    if (Platform.isWindows && !state.setupPlan.ready) {
+    if (Platform.isWindows && state.setupPlan.needsSetup) {
       openSetup();
       return;
     }
@@ -1759,11 +1870,11 @@ class TrosController extends Notifier<TrosAppState> {
     bool pinManual = true,
   }) async {
     var nextSettings = state.settings;
-    var pinnedChanged = false;
-    if (pinManual && !nextSettings.autoSelectManualOverride) {
+    if (pinManual) _stopAutoSelectLoop();
+    final generation = _autoSelectGeneration;
+    final pinnedChanged = pinManual && !nextSettings.autoSelectManualOverride;
+    if (pinnedChanged) {
       nextSettings = nextSettings.copyWith(autoSelectManualOverride: true);
-      pinnedChanged = true;
-      _stopAutoSelectLoop();
     }
 
     state = state.copyWith(
@@ -1775,7 +1886,9 @@ class TrosController extends Notifier<TrosAppState> {
       await _storage.saveSettings(nextSettings);
     }
 
-    if (autoSwitchIfConnected && state.runtime.phase.isActive) {
+    bool stillSelected() => ref.mounted && generation == _autoSelectGeneration &&
+        state.selectedProfileId == profileId && state.runtime.phase.isActive;
+    if (autoSwitchIfConnected && stillSelected()) {
       final profile = state.selectedProfile;
       if (profile != null) {
         final livePool = _orchestrator.activePool;
@@ -1791,6 +1904,7 @@ class TrosController extends Notifier<TrosAppState> {
             profileId: profile.id,
             latencyMs: profile.latencyMs,
           );
+          if (!stillSelected()) return;
           if (switched) {
             _appendLog(
               'PROFILES',
@@ -1809,6 +1923,12 @@ class TrosController extends Notifier<TrosAppState> {
     AppSettings next, {
     bool reconnectIfActive = false,
   }) async {
+    next = next.withRequiredProtection;
+    if (next.strictPrivacy != state.settings.strictPrivacy &&
+        (state.runtime.phase.isActive || state.runtime.phase.isBusy)) {
+      _appendLog('ROUTING', LogLevel.warn, 'Перед сменой строгой приватности отключите туннель.');
+      return;
+    }
     if ((next.lanSharingEnabled || next.requireLocalProxyAuth) &&
         AppSettings.isWeakOrEmptyProxyPassword(next.proxyPassword)) {
       next = next.copyWith(
@@ -1879,7 +1999,8 @@ class TrosController extends Notifier<TrosAppState> {
     final nextFwActive = next.killSwitch && next.killSwitchFirewallBlock;
     final needsFirewallSync = Platform.isWindows &&
         (nextFwActive != prevFwActive ||
-            (nextFwActive && next.killSwitchAllowLan != prevKsLan));
+            (nextFwActive && next.killSwitchAllowLan != prevKsLan) ||
+            (next.strictPrivacy && !prev.strictPrivacy));
 
     if (needsFirewallSync) {
       try {
@@ -1892,6 +2013,7 @@ class TrosController extends Notifier<TrosAppState> {
       } catch (e) {
         _appendLog('KILLSWITCH', LogLevel.error, e.toString());
         final reverted = next.copyWith(
+          routingMode: prev.routingMode,
           killSwitch: prevKillSwitch,
           killSwitchFirewallBlock: prevFwBlock,
           killSwitchAllowLan: prevKsLan,
@@ -1903,6 +2025,8 @@ class TrosController extends Notifier<TrosAppState> {
     }
 
     final shouldReconnect = reconnectIfActive ||
+        nextFwActive != prevFwActive ||
+        next.routingMode != prev.routingMode ||
         next.killSwitch != prevKillSwitch ||
         (next.killSwitch && next.killSwitchAllowLan != prevKsLan);
 
@@ -2706,7 +2830,7 @@ class TrosController extends Notifier<TrosAppState> {
             : pattern.split(RegExp(r'[\r\n,;]+')))
         .map((e) {
           if (matchType == RuleMatchType.processName) {
-            return RoutingRule.normalizeProcessName(e);
+            return RoutingRule.processBasename(e);
           }
           if (matchType == RuleMatchType.domainSuffix) {
             return RoutingRule.normalizeSiteEntry(e);
@@ -2947,14 +3071,14 @@ class TrosController extends Notifier<TrosAppState> {
 
   Future<int> addAppSplitEntries(List<String> rawExes) async {
     final existing = state.settings.splitTunnelApps
-        .map(RoutingRule.normalizeProcessName)
+        .map(RoutingRule.processBasename)
         .where((e) => e.isNotEmpty)
         .toList();
-    final seen = existing.toSet();
+    final seen = existing.map((name) => name.toLowerCase()).toSet();
     var added = 0;
     for (final raw in rawExes) {
-      final norm = RoutingRule.normalizeProcessName(raw);
-      if (norm.isNotEmpty && seen.add(norm)) {
+      final norm = RoutingRule.processBasename(raw);
+      if (norm.isNotEmpty && seen.add(norm.toLowerCase())) {
         existing.add(norm);
         added++;
       }

@@ -56,19 +56,20 @@ type mockWfpSession struct {
 }
 
 type mockWfpBackend struct {
-	nextHandle      wfpHandle
-	nextFilterID    uint64
-	committed       *mockWfpState
-	sessions        map[wfpHandle]*mockWfpSession
-	interfaceLuids  map[string]uint64
-	openCount       int
-	dynamicOpens    int
-	txBeginCount    int
-	txCommitCount   int
-	txAbortCount    int
-	failBeginTxOnce bool
-	failAddFilterAt int // 1-based filter add call index to fail; 0 = disabled
-	addFilterCalls  int
+	disabledFilterID uint64
+	nextHandle       wfpHandle
+	nextFilterID     uint64
+	committed        *mockWfpState
+	sessions         map[wfpHandle]*mockWfpSession
+	interfaceLuids   map[string]uint64
+	openCount        int
+	dynamicOpens     int
+	txBeginCount     int
+	txCommitCount    int
+	txAbortCount     int
+	failBeginTxOnce  bool
+	failAddFilterAt  int // 1-based filter add call index to fail; 0 = disabled
+	addFilterCalls   int
 }
 
 func newMockWfpBackend() *mockWfpBackend {
@@ -260,7 +261,7 @@ func (m *mockWfpBackend) DeleteFilterByID(h wfpHandle, id uint64) error {
 	return nil
 }
 
-func (m *mockWfpBackend) ListProviderFilterIDs(h wfpHandle, providerKey windows.GUID, layers []windows.GUID) ([]uint64, error) {
+func (m *mockWfpBackend) ListProviderFilterIDs(h wfpHandle, providerKey windows.GUID, layers []windows.GUID, includeInactive bool) ([]uint64, error) {
 	s, err := m.getSession(h)
 	if err != nil {
 		return nil, err
@@ -271,7 +272,7 @@ func (m *mockWfpBackend) ListProviderFilterIDs(h wfpHandle, providerKey windows.
 	}
 	var ids []uint64
 	for id, spec := range m.activeState(s).filters {
-		if spec.Provider == providerKey && layerSet[spec.Layer] {
+		if (includeInactive || id != m.disabledFilterID) && spec.Provider == providerKey && layerSet[spec.Layer] {
 			ids = append(ids, id)
 		}
 	}
@@ -411,14 +412,14 @@ func TestWfpFilterSpecGenerationAndPriorities(t *testing.T) {
 	specs := buildWfpFilterSpecs(planNoLan)
 
 	var (
-		hasBlockV4, hasBlockV6         bool
-		hasLoopFlagV4, hasLoopFlagV6   bool
-		hasLoopV4, hasLoopV6           bool
-		hasDhcpV4, hasDhcpV6           bool
-		hasTunV4, hasTunV6             bool
-		hasAppV4, hasAppV6             bool
-		hasEpV4, hasEpV6               bool
-		lanRuleCount                   int
+		hasBlockV4, hasBlockV6       bool
+		hasLoopFlagV4, hasLoopFlagV6 bool
+		hasLoopV4, hasLoopV6         bool
+		hasDhcpV4, hasDhcpV6         bool
+		hasTunV4, hasTunV6           bool
+		hasAppV4, hasAppV6           bool
+		hasEpV4, hasEpV6             bool
+		lanRuleCount                 int
 	)
 
 	for _, s := range specs {
@@ -476,12 +477,12 @@ func TestWfpFilterSpecGenerationAndPriorities(t *testing.T) {
 			hasAppV6 = true
 		case "tros-ks-permit-endpoint-v4-0":
 			hasEpV4 = true
-			if len(s.Conditions) != 2 || s.Conditions[1].Port != 51820 {
+			if len(s.Conditions) != 3 || s.Conditions[2].Proto != ipProtoUDP || s.Conditions[1].Port != 51820 {
 				t.Fatalf("unexpected IPv4 endpoint conditions: %+v", s.Conditions)
 			}
 		case "tros-ks-permit-endpoint-v6-1":
 			hasEpV6 = true
-			if len(s.Conditions) != 2 || s.Conditions[1].Port != 443 {
+			if len(s.Conditions) != 3 || s.Conditions[2].Proto != ipProtoUDP || s.Conditions[1].Port != 443 {
 				t.Fatalf("unexpected IPv6 endpoint conditions: %+v", s.Conditions)
 			}
 		}
@@ -518,7 +519,6 @@ func TestWfpKillSwitchIdempotentEnableRefreshDisableAndDynamicSession(t *testing
 
 	ks := &KillSwitch{
 		backend:         mock,
-		discoverCoresFn: func() []string { return nil },
 		serviceExeFn:    func() string { return `C:\ProgramData\tros\service\tros-service.exe` },
 		legacyStatePath: filepath.Join(t.TempDir(), "nonexistent.active"),
 	}
@@ -585,7 +585,6 @@ func TestWfpKillSwitchTransactionalRollbackAndFailClosed(t *testing.T) {
 
 		ks := &KillSwitch{
 			backend:         mock,
-			discoverCoresFn: func() []string { return nil },
 			serviceExeFn:    func() string { return `C:\ProgramData\tros\service\tros-service.exe` },
 			legacyStatePath: filepath.Join(t.TempDir(), "none.active"),
 		}
@@ -609,7 +608,6 @@ func TestWfpKillSwitchTransactionalRollbackAndFailClosed(t *testing.T) {
 		mock := newMockWfpBackend()
 		ks := &KillSwitch{
 			backend:         mock,
-			discoverCoresFn: func() []string { return nil },
 			serviceExeFn:    func() string { return `C:\ProgramData\tros\service\tros-service.exe` },
 			legacyStatePath: filepath.Join(t.TempDir(), "none.active"),
 		}
@@ -636,7 +634,6 @@ func TestWfpKillSwitchTransactionalRollbackAndFailClosed(t *testing.T) {
 		mock := newMockWfpBackend()
 		ks := &KillSwitch{
 			backend:         mock,
-			discoverCoresFn: func() []string { return nil },
 			serviceExeFn:    func() string { return `C:\ProgramData\tros\service\tros-service.exe` },
 			legacyStatePath: filepath.Join(t.TempDir(), "none.active"),
 		}
@@ -645,6 +642,12 @@ func TestWfpKillSwitchTransactionalRollbackAndFailClosed(t *testing.T) {
 			t.Fatalf("initial enable failed: %v", err)
 		}
 		mock.failBeginTxOnce = true
+		if err := ks.Enable(KillSwitchConfig{AllowLan: true}, nil); err == nil || !ks.verified("") || mock.dynamicOpens != 1 {
+			t.Fatal("transaction contention closed a live session")
+		}
+		if err := mock.CloseSession(ks.session); err != nil {
+			t.Fatal(err)
+		}
 		if err := ks.Enable(KillSwitchConfig{AllowLan: true}, nil); err != nil {
 			t.Fatalf("expected transparent recovery on stale session, got: %v", err)
 		}
@@ -757,7 +760,6 @@ func TestWfpKillSwitchSanitizationAndHttpEndpoints(t *testing.T) {
 	mock.interfaceLuids["tros_awg"] = 0xAABBCCDDEEFF0011
 	ks := &KillSwitch{
 		backend:         mock,
-		discoverCoresFn: func() []string { return nil },
 		serviceExeFn:    func() string { return `C:\ProgramData\tros\service\tros-service.exe` },
 		legacyStatePath: filepath.Join(tmp, "none.active"),
 	}
@@ -800,7 +802,7 @@ func TestWfpKillSwitchSanitizationAndHttpEndpoints(t *testing.T) {
 	if err := json.Unmarshal(recSt.Body.Bytes(), &ksSt); err != nil {
 		t.Fatal(err)
 	}
-	if !ksSt.Enabled || ksSt.Backend != "wfp" || len(ksSt.TunLuids) != 1 || ksSt.TunLuids[0] != 0xAABBCCDDEEFF0011 {
+	if !ksSt.Enabled || ksSt.Backend != "wfp" || len(ksSt.TunLuids) != 0 || len(ksSt.ServerEndpoints) != 0 {
 		t.Fatalf("unexpected KillSwitchStatus: %+v", ksSt)
 	}
 	for _, app := range ksSt.AllowedCores {

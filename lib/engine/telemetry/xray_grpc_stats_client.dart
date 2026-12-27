@@ -22,6 +22,7 @@ class XrayGrpcStatsClient {
   final int port;
 
   Socket? _socket;
+  Future<bool>? _connecting;
   StreamSubscription<Uint8List>? _sub;
   final BytesBuilder _rxBuf = BytesBuilder(copy: false);
   final Map<int, _PendingStream> _pending = {};
@@ -39,6 +40,10 @@ class XrayGrpcStatsClient {
   Future<bool> _ensureConnected() async {
     if (_closed) return false;
     if (_socket != null) return true;
+    return _connecting ??= _connect().whenComplete(() => _connecting = null);
+  }
+
+  Future<bool> _connect() async {
     try {
       final sock = await Socket.connect(
         InternetAddress.loopbackIPv4,
@@ -58,10 +63,15 @@ class XrayGrpcStatsClient {
       sock.add(_clientPreface);
       sock.add(_emptySettingsFrame);
 
+      void dropCurrent() {
+        if (identical(_socket, sock)) _dropConnection();
+      }
       _sub = sock.listen(
-        _onBytes,
-        onError: (_) => _dropConnection(),
-        onDone: _dropConnection,
+        (chunk) {
+          if (identical(_socket, sock)) _onBytes(chunk);
+        },
+        onError: (_) => dropCurrent(),
+        onDone: dropCurrent,
         cancelOnError: true,
       );
       return true;
@@ -78,7 +88,7 @@ class XrayGrpcStatsClient {
   /// 2-hop / 3-hop chains never double/triple-count traffic.
   Future<XrayTrafficSample?> queryOutboundTraffic({
     String pattern = 'outbound>>>',
-    bool reset = true,
+    bool reset = false,
     Set<String>? allowedOutboundTags,
     Duration timeout = const Duration(seconds: 2),
   }) async {
@@ -110,13 +120,20 @@ class XrayGrpcStatsClient {
       sock.add(_buildFrame(0x00, 0x01, streamId, grpcBody));
 
       final rawData = await completer.future.timeout(timeout);
+      // A trailers-only error or partial message is not a counter reset.
+      if (rawData.length < 5 || rawData[0] != 0 ||
+          ByteData.sublistView(rawData).getUint32(1) != rawData.length - 5) {
+        return null;
+      }
       return parseQueryStatsResponse(
         rawData,
         allowedOutboundTags: allowedOutboundTags,
       );
     } catch (_) {
-      _pending.remove(streamId);
-      _dropConnection();
+      if (identical(_socket, sock)) {
+        _pending.remove(streamId);
+        _dropConnection();
+      }
       return null;
     }
   }
@@ -129,6 +146,10 @@ class XrayGrpcStatsClient {
     while (data.length - offset >= 9) {
       final len =
           (data[offset] << 16) | (data[offset + 1] << 8) | data[offset + 2];
+      if (len > 1 << 20) {
+        _dropConnection();
+        return;
+      }
       if (data.length - offset < 9 + len) break;
 
       final type = data[offset + 3];
@@ -181,6 +202,10 @@ class XrayGrpcStatsClient {
         }
         final st = _pending[streamId];
         if (st != null && body.isNotEmpty) {
+          if (st.data.length + body.length > 1 << 20) {
+            _dropConnection();
+            return;
+          }
           st.data.add(body);
         }
         // Replenish connection flow-control window always, and stream window

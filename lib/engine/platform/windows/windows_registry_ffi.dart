@@ -88,13 +88,14 @@ typedef _RegCloseKeyNative = Int32 Function(IntPtr hKey);
 typedef _RegCloseKeyDart = int Function(int hKey);
 
 /// Zero-process-spawn Windows Registry client via direct `advapi32.dll` FFI.
-/// Sub-millisecond reads/writes to `HKEY_CURRENT_USER` without spawning `reg.exe`.
+/// Defaults to HKCU. An explicit root also supports reads from HKLM and
+/// private application hives without redirecting the process-wide registry.
 class WindowsRegistryFfi {
   const WindowsRegistryFfi._();
 
   // Win32 HKEY_CURRENT_USER = (HKEY)(ULONG_PTR)((LONG)0x80000001) = -2147483647.
   static const int hkeyCurrentUser = -2147483647;
-  static const int _hkeyLocalMachine = -2147483646;
+  static const int hkeyLocalMachine = -2147483646;
 
   static const int _errorSuccess = 0;
   static const int _keyQueryValue = 0x0001;
@@ -129,7 +130,7 @@ class WindowsRegistryFfi {
         lib.lookupFunction<_RegCloseKeyNative, _RegCloseKeyDart>('RegCloseKey');
   }
 
-  static bool valueExists(String subKey, String valueName) {
+  static bool valueExists(String subKey, String valueName, {int root = hkeyCurrentUser}) {
     if (!Platform.isWindows) return false;
     _ensureLoaded();
     final subKeyPtr = subKey.toNativeUtf16();
@@ -138,7 +139,7 @@ class WindowsRegistryFfi {
     final dataLen = calloc<Uint32>();
     try {
       final openRes = _regOpenKeyExW!(
-        hkeyCurrentUser,
+        root,
         subKeyPtr,
         0,
         _keyQueryValue,
@@ -167,7 +168,7 @@ class WindowsRegistryFfi {
     }
   }
 
-  static int? readDword(String subKey, String valueName) {
+  static int? readDword(String subKey, String valueName, {int root = hkeyCurrentUser}) {
     if (!Platform.isWindows) return null;
     _ensureLoaded();
     final subKeyPtr = subKey.toNativeUtf16();
@@ -178,7 +179,7 @@ class WindowsRegistryFfi {
     final dataLen = calloc<Uint32>()..value = 4;
     try {
       final openRes = _regOpenKeyExW!(
-        hkeyCurrentUser,
+        root,
         subKeyPtr,
         0,
         _keyQueryValue,
@@ -213,7 +214,7 @@ class WindowsRegistryFfi {
   static String? readString(
     String subKey,
     String valueName, {
-    bool machine = false,
+    int root = hkeyCurrentUser,
   }) {
     if (!Platform.isWindows) return null;
     _ensureLoaded();
@@ -224,7 +225,7 @@ class WindowsRegistryFfi {
     final dataLen = calloc<Uint32>();
     try {
       final openRes = _regOpenKeyExW!(
-        machine ? _hkeyLocalMachine : hkeyCurrentUser,
+        root,
         subKeyPtr,
         0,
         _keyQueryValue,
@@ -277,7 +278,7 @@ class WindowsRegistryFfi {
     }
   }
 
-  static bool writeDword(String subKey, String valueName, int value) {
+  static bool writeDword(String subKey, String valueName, int value, {int root = hkeyCurrentUser}) {
     if (!Platform.isWindows) return false;
     _ensureLoaded();
     final subKeyPtr = subKey.toNativeUtf16();
@@ -286,7 +287,7 @@ class WindowsRegistryFfi {
     final dataPtr = calloc<Uint32>()..value = value;
     try {
       final openRes = _regCreateKeyExW!(
-        hkeyCurrentUser,
+        root,
         subKeyPtr,
         0,
         nullptr,
@@ -319,7 +320,7 @@ class WindowsRegistryFfi {
     }
   }
 
-  static bool writeString(String subKey, String valueName, String value) {
+  static bool writeString(String subKey, String valueName, String value, {int root = hkeyCurrentUser}) {
     if (!Platform.isWindows) return false;
     _ensureLoaded();
     final subKeyPtr = subKey.toNativeUtf16();
@@ -328,7 +329,7 @@ class WindowsRegistryFfi {
     final hKeyOut = calloc<IntPtr>();
     try {
       final openRes = _regCreateKeyExW!(
-        hkeyCurrentUser,
+        root,
         subKeyPtr,
         0,
         nullptr,
@@ -363,7 +364,7 @@ class WindowsRegistryFfi {
     }
   }
 
-  static bool deleteValue(String subKey, String valueName) {
+  static bool deleteValue(String subKey, String valueName, {int root = hkeyCurrentUser}) {
     if (!Platform.isWindows) return false;
     _ensureLoaded();
     final subKeyPtr = subKey.toNativeUtf16();
@@ -371,7 +372,7 @@ class WindowsRegistryFfi {
     final hKeyOut = calloc<IntPtr>();
     try {
       final openRes = _regOpenKeyExW!(
-        hkeyCurrentUser,
+        root,
         subKeyPtr,
         0,
         _keySetValue,

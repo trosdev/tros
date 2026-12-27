@@ -12,6 +12,7 @@ import '../../../domain/models/app_settings.dart';
 import '../../../domain/models/auto_select_config.dart';
 import '../../../domain/models/chain_config.dart';
 import '../../../domain/models/connection_state.dart';
+import '../../../domain/models/routing_rule.dart';
 import '../../../domain/models/inbounds_config.dart';
 import '../../../domain/models/server_profile.dart';
 import '../../../domain/models/vpn_core_type.dart';
@@ -247,7 +248,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
           s.runtime.activeMode,
           s.runtime.connectedAt,
           s.runtime.errorMessage,
-          s.serviceStatus.reachable && s.serviceStatus.killSwitch,
+          s.serviceStatus.hasWfpFilters,
           s.isTestingLatency,
           s.runtime.isAutoSelectProbing,
           s.runtime.isLivePoolActive,
@@ -319,7 +320,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
         settings.killSwitchFirewallBlock;
     final locked =
         phase.isActive && settings.killSwitch && settings.killSwitchHoldToStop;
-    final mode = activeMode ?? settings.connectionMode;
+    final mode = activeMode ?? settings.effectiveForCore.connectionMode;
 
     Widget selector() => OverlayPortal.overlayChildLayoutBuilder(
       controller: _portal,
@@ -700,7 +701,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
                   text: filtersActive
                       ? str.ksHomeBlockedBanner
                       : str.ksHomeUnconfirmed,
-                  action: filtersActive
+                  action: settings.strictPrivacy
+                      ? MonoButton(label: str.navSettings, compact: true, onPressed: widget.onOpenSettings)
+                      : filtersActive
                       ? MonoButton(
                           label: str.ksTurnOffShort,
                           compact: true,
@@ -1407,6 +1410,16 @@ class _QuickSettingsSheet extends ConsumerWidget {
         : settings.connectionMode;
     final lanBlockedByKs = settings.killSwitch && !settings.killSwitchAllowLan;
 
+    void toggleKillSwitch(bool value) {
+      if (!value && settings.strictPrivacy) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(str.nativeTunKillSwitchHint)),
+        );
+        return;
+      }
+      ctrl.updateSettings(settings.copyWith(killSwitch: value));
+    }
+
     final eligibleExit = ChainResolver.eligibleProfilesForExit(
       allProfiles: profiles,
       mainProfileId: selectedProfile?.id,
@@ -1466,10 +1479,11 @@ class _QuickSettingsSheet extends ConsumerWidget {
     }
 
     Future<void> onModePicked(ConnectionMode mode) async {
-      if (settings.killSwitch && mode != ConnectionMode.tun) {
+      if ((settings.killSwitch || settings.routingMode == RoutingMode.global) &&
+          mode != ConnectionMode.tun) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(str.quickKillSwitchLocksVpn),
+            content: Text(settings.killSwitch ? str.quickKillSwitchLocksVpn : str.allTrafficNeedsTun),
             behavior: SnackBarBehavior.floating,
             duration: const Duration(seconds: 3),
           ),
@@ -1599,9 +1613,7 @@ class _QuickSettingsSheet extends ConsumerWidget {
                       settings.killSwitch) ...[
                     Divider(color: p.border, height: 1, thickness: 1),
                     _QuickSheetInteractiveRow(
-                      onTap: () => ctrl.updateSettings(
-                        settings.copyWith(killSwitch: !settings.killSwitch),
-                      ),
+                      onTap: () => toggleKillSwitch(!settings.killSwitch),
                       child: Row(
                         children: [
                           Icon(
@@ -1625,9 +1637,7 @@ class _QuickSettingsSheet extends ConsumerWidget {
                           const SizedBox(width: 8),
                           MonoSwitch(
                             value: settings.killSwitch,
-                            onChanged: (v) => ctrl.updateSettings(
-                              settings.copyWith(killSwitch: v),
-                            ),
+                            onChanged: toggleKillSwitch,
                           ),
                         ],
                       ),
@@ -2178,11 +2188,18 @@ class _ConnectionInspectorDialog extends ConsumerWidget {
                 value: str.connectionModeLabel(effectiveMode),
               ),
               _InfoRow(label: str.labelCore, value: str.coreName(activeCore)),
-              _InfoRow(label: 'DNS', value: str.dnsModeLabel(settings.dnsMode)),
+              if (runtime.phase.isActive && activeCore == VpnCoreType.xray &&
+                  effectiveMode == ConnectionMode.tun)
+                _InfoRow(label: 'TUN', value: runtime.nativeXrayTun
+                    ? 'Xray Native' : 'sing-box → Xray'),
+              _InfoRow(label: 'DNS', value: str.dnsModeLabel(
+                  runtime.activeDnsMode ?? settings.effectiveForCore.dnsMode)),
+              if (runtime.activeRoutingMode != null)
+                _InfoRow(label: str.routingModeTitle, value: str.routingModeLabel(runtime.activeRoutingMode!)),
               _InfoRow(label: str.labelPort, value: portLabel),
               _InfoRow(
                 label: str.labelConnections,
-                value: '${runtime.activeConnections.length}',
+                value: runtime.supportsLiveConnections ? '${runtime.activeConnections.length}' : '—',
               ),
               if (runtime.activePid != null)
                 _InfoRow(label: 'PID', value: '${runtime.activePid}'),

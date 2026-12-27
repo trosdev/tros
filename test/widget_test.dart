@@ -73,7 +73,7 @@ void main() {
       expect(profile.shortId, 'a1b2');
       expect(profile.countryCode, 'DE');
       expect(profile.extraParams['xhttpExtra'], isA<Map<String, dynamic>>());
-      expect(profile.resolveCore(VpnCoreType.auto), VpnCoreType.xray);
+      expect(CoreSelectionEngine.resolve(profile: profile, settings: const AppSettings()).primaryCore, VpnCoreType.xray);
     });
 
     test('leaves fingerprint empty when omitted so global uTLS fingerprint works', () {
@@ -99,7 +99,7 @@ void main() {
       expect(profile, isNotNull);
       expect(profile!.protocol, VpnProtocol.hysteria2);
       expect(profile.extraParams['obfs'], 'salamander');
-      expect(profile.resolveCore(VpnCoreType.auto), VpnCoreType.singBox);
+      expect(CoreSelectionEngine.resolve(profile: profile, settings: const AppSettings()).primaryCore, VpnCoreType.singBox);
     });
 
     test('parses base64 batch subscription', () {
@@ -374,7 +374,7 @@ void main() {
           },
         ),
         settings: settings.copyWith(connectionMode: ConnectionMode.systemProxy),
-        rules: rules,
+        rules: rules.where((r) => r.matchType != RuleMatchType.processName).toList(),
         controlPort: 19091,
       );
       final json = jsonDecode(result.configContent) as Map<String, dynamic>;
@@ -433,7 +433,7 @@ PersistentKeepalive = 25
       expect(batch.length, 1);
       final awg = batch.first;
       expect(awg.protocol, VpnProtocol.amneziaWg);
-      expect(awg.resolveCore(VpnCoreType.auto), VpnCoreType.amneziaWg);
+      expect(CoreSelectionEngine.resolve(profile: awg, settings: const AppSettings()).primaryCore, VpnCoreType.amneziaWg);
       expect(awg.extraParams['Jc'], '5');
       expect(awg.extraParams['I1'], '<b 0xc700000001>');
 
@@ -1863,10 +1863,18 @@ PersistentKeepalive = 25
       expect(idxSite, greaterThan(idxApp));
       expect(idxMs, greaterThan(idxSite));
 
-      // 2. Xray (System Proxy mode — Xray owns routing/DNS directly)
-      final xr = const XrayConfigBuilder().build(
+      // System proxy cannot capture all processes. Reject that combination
+      // before generating a config, then check the supported site-only mode.
+      expect(() => const XrayConfigBuilder().build(
         profile: vlessNode,
         settings: settings.copyWith(connectionMode: ConnectionMode.systemProxy),
+        rules: rules,
+        controlPort: 19091,
+      ), throwsUnsupportedError);
+      final xr = const XrayConfigBuilder().build(
+        profile: vlessNode,
+        settings: settings.copyWith(connectionMode: ConnectionMode.systemProxy,
+            splitTunnelMode: SplitTunnelMode.disabled),
         rules: rules,
         controlPort: 19091,
       );
@@ -2629,29 +2637,21 @@ PersistentKeepalive = 25
       expect(restored.utlsFingerprint, 'randomized');
     });
 
-    test('Auto core Option A prefers Xray for TCP+TLS/REALITY when fragmentation is enabled', () {
-      expect(
-        tlsNode.resolveCore(VpnCoreType.auto, tlsFragmentEnabled: false),
-        VpnCoreType.singBox,
-      );
-      expect(
-        tlsNode.resolveCore(VpnCoreType.auto, tlsFragmentEnabled: true),
-        VpnCoreType.xray,
-      );
-      expect(
-        realityNode.resolveCore(VpnCoreType.auto, tlsFragmentEnabled: true),
-        VpnCoreType.xray,
-      );
-      // UDP/QUIC protocols stay on sing-box even when fragmentation is ON.
-      expect(
-        hy2Node.resolveCore(VpnCoreType.auto, tlsFragmentEnabled: true),
-        VpnCoreType.singBox,
-      );
-      // Explicit global or per-profile sing-box override is strictly respected.
-      expect(
-        tlsNode.resolveCore(VpnCoreType.singBox, tlsFragmentEnabled: true),
-        VpnCoreType.singBox,
-      );
+    test('Auto-Core respects transport, TLS fragmentation and explicit overrides', () {
+      for (final (profile, fragment, preferred, expected) in [
+        (tlsNode, false, VpnCoreType.auto, VpnCoreType.singBox),
+        (tlsNode, true, VpnCoreType.auto, VpnCoreType.xray),
+        (realityNode, true, VpnCoreType.auto, VpnCoreType.xray),
+        (hy2Node, true, VpnCoreType.auto, VpnCoreType.singBox),
+        (tlsNode, true, VpnCoreType.singBox, VpnCoreType.singBox),
+      ]) {
+        final selection = CoreSelectionEngine.resolve(
+          profile: profile,
+          settings: AppSettings(globalCore: preferred, tlsFragmentEnabled: fragment),
+        );
+        expect(selection.primaryCore, expected, reason: '${profile.name} / $preferred / $fragment');
+        if (preferred.isConcrete) expect(selection.fallbackCore, isNull);
+      }
     });
 
     test('SingBoxConfigBuilder emits native tls.fragment/record_fragment, ECH, mixed SNI (TLS only), and suppresses Windows engine', () {
@@ -5561,9 +5561,9 @@ rules:
           coreType: VpnCoreType.singBox,
           controlPort: server.port,
           clashApiSecret: secret,
-          onSample: (down, up) {
+          onSample: (reading) {
             if (!sampleCompleter.isCompleted) {
-              sampleCompleter.complete((down, up));
+              sampleCompleter.complete((reading.downRate, reading.upRate));
             }
           },
         );
@@ -7242,8 +7242,13 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC
 
   group('Package 5 — Native WFP Kill Switch (P0.3) Dart client integration', () {
     test('TrosServiceStatus parses v1.5.0 WFP Kill Switch metadata and version gate', () {
-      expect(WindowsServiceClient.expectedServiceVersion, '1.5.1');
-      expect(CoreOrchestrator.expectedServiceVersion, '1.5.1');
+      expect(WindowsServiceClient.expectedServiceVersion, '1.6.2');
+      expect(CoreOrchestrator.expectedServiceVersion, '1.6.2');
+      const native = TrosServiceStatus(reachable: true, elevated: true, version: '1.6.1');
+      expect(native.supportsNativeXrayTun, isTrue);
+      expect(native.supportsNetworkMetrics, isFalse);
+      const diagnostics = TrosServiceStatus(reachable: true, elevated: true, version: '1.6.2');
+      expect(diagnostics.supportsNetworkMetrics, isTrue);
 
       final st150 = TrosServiceStatus.fromJson(const {
         'running': true,
@@ -7260,6 +7265,7 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC
       expect(st150.killSwitchFilters, 24);
       expect(st150.supportsCoreInstall, isTrue);
       expect(st150.supportsWfpKillSwitch, isTrue);
+      expect(st150.supportsNativeXrayTun, isFalse);
 
       final st140 = TrosServiceStatus.fromJson(const {
         'running': false,
@@ -7273,125 +7279,7 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC
       expect(st140.killSwitchFilters, 0);
     });
 
-    test('CoreOrchestrator.extractKillSwitchEndpoints covers single, IPv6, chain, pool and raw AWG', () {
-      final now = DateTime(2026);
-      final singleV4 = ServerProfile(
-        id: 'v4',
-        name: 'V4',
-        protocol: VpnProtocol.vless,
-        address: '198.51.100.10',
-        port: 443,
-        uuidOrPassword: 'u',
-        createdAt: now,
-      );
-      expect(
-        CoreOrchestrator.extractKillSwitchEndpoints(
-          profile: singleV4,
-          core: VpnCoreType.singBox,
-        ),
-        ['198.51.100.10:443'],
-      );
-
-      final singleV6 = ServerProfile(
-        id: 'v6',
-        name: 'V6',
-        protocol: VpnProtocol.vless,
-        address: '2001:db8::42',
-        port: 8443,
-        uuidOrPassword: 'u',
-        createdAt: now,
-      );
-      expect(
-        CoreOrchestrator.extractKillSwitchEndpoints(
-          profile: singleV6,
-          core: VpnCoreType.xray,
-        ),
-        ['[2001:db8::42]:8443'],
-      );
-
-      final loopback = ServerProfile(
-        id: 'lo',
-        name: 'LO',
-        protocol: VpnProtocol.vless,
-        address: '127.0.0.1',
-        port: 443,
-        uuidOrPassword: 'u',
-        createdAt: now,
-      );
-      expect(
-        CoreOrchestrator.extractKillSwitchEndpoints(
-          profile: loopback,
-          core: VpnCoreType.singBox,
-        ),
-        isEmpty,
-      );
-
-      // Chain: egress goes to entryHop, NOT exitHop.
-      final entryHop = ServerProfile(
-        id: 'entry',
-        name: 'Entry',
-        protocol: VpnProtocol.vless,
-        address: '203.0.113.1',
-        port: 443,
-        uuidOrPassword: 'u',
-        createdAt: now,
-      );
-      final exitHop = ServerProfile(
-        id: 'exit',
-        name: 'Exit',
-        protocol: VpnProtocol.vless,
-        address: '203.0.113.2',
-        port: 443,
-        uuidOrPassword: 'u',
-        createdAt: now,
-      );
-      expect(
-        CoreOrchestrator.extractKillSwitchEndpoints(
-          profile: singleV4,
-          core: VpnCoreType.singBox,
-          chain: ChainContext(entryHop: entryHop, exitHop: exitHop),
-        ),
-        ['203.0.113.1:443'],
-      );
-
-      // Multi-node Auto Select pool: includes all candidate endpoints.
-      final pool = AutoSelectPool(
-        candidates: [entryHop, exitHop],
-        initialProfileId: entryHop.id,
-        goal: AutoSelectGoal.fastest,
-        effectiveGoal: AutoSelectGoal.fastest,
-        resolvedCore: VpnCoreType.singBox,
-      );
-      expect(
-        CoreOrchestrator.extractKillSwitchEndpoints(
-          profile: entryHop,
-          core: VpnCoreType.singBox,
-          pool: pool,
-        ),
-        ['203.0.113.1:443', '203.0.113.2:443'],
-      );
-
-      // Raw AmneziaWG config parses Endpoint = host:port.
-      final rawAwg = ServerProfile(
-        id: 'awg',
-        name: 'AWG',
-        protocol: VpnProtocol.raw,
-        address: '',
-        port: 0,
-        uuidOrPassword: '',
-        rawConfig: '[Interface]\nPrivateKey = AAAA\n[Peer]\nPublicKey = BBBB\nEndpoint = 198.51.100.55:51820\n',
-        createdAt: now,
-      );
-      expect(
-        CoreOrchestrator.extractKillSwitchEndpoints(
-          profile: rawAwg,
-          core: VpnCoreType.amneziaWg,
-        ),
-        ['198.51.100.55:51820'],
-      );
-    });
-
-    test('WindowsServiceClient.setKillSwitch sends extended WFP fields and parses response', () async {
+    test('Kill Switch IPC sends preferences only, with authentication', () async {
       final prevHttpOverrides = HttpOverrides.current;
       HttpOverrides.global = null;
       try {
@@ -7421,19 +7309,6 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC
             await req.response.close();
             return;
           }
-          if (req.uri.path == '/killswitch/status') {
-            req.response
-              ..statusCode = HttpStatus.ok
-              ..headers.contentType = ContentType.json
-              ..write(jsonEncode({
-                'enabled': true,
-                'backend': 'wfp',
-                'filterCount': 18,
-                'allowLan': false,
-              }));
-            await req.response.close();
-            return;
-          }
           req.response.statusCode = HttpStatus.notFound;
           await req.response.close();
         });
@@ -7446,27 +7321,16 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC
           final st = await client.setKillSwitch(
             enabled: true,
             allowLan: false,
-            corePaths: const [r'C:\ProgramData\tros\cores\sing-box.exe'],
-            tunInterface: 'tros-tun',
-            tunInterfaceLuid: 123456789,
-            serverEndpoints: const ['198.51.100.55:51820'],
             bootstrapDns: const ['77.88.8.8'],
           );
           expect(capturedToken, 'test-wfp-token');
-          expect(capturedBody?['enabled'], isTrue);
-          expect(capturedBody?['allowLan'], isFalse);
-          expect(capturedBody?['tunInterface'], 'tros-tun');
-          expect(capturedBody?['tunInterfaceLuid'], 123456789);
-          expect(capturedBody?['serverEndpoints'], ['198.51.100.55:51820']);
-          expect(capturedBody?['bootstrapDns'], ['77.88.8.8']);
+          expect(capturedBody, {
+            'enabled': true, 'allowLan': false, 'bootstrapDns': ['77.88.8.8'],
+          });
           expect(st.killSwitch, isTrue);
           expect(st.killSwitchBackend, 'wfp');
           expect(st.killSwitchFilters, 18);
           expect(st.supportsWfpKillSwitch, isTrue);
-
-          final ksStatus = await client.getKillSwitchStatus();
-          expect(ksStatus?['backend'], 'wfp');
-          expect(ksStatus?['filterCount'], 18);
         } finally {
           client.dispose();
           await server.close(force: true);
@@ -8010,6 +7874,10 @@ class _FakeWindowsServiceClient extends WindowsServiceClient {
     String? preCoreDir,
     int preCoreReadyPort = 0,
     String? tunInterface,
+    String? nativeSession,
+    String? runToken,
+    bool strictPrivacy = false,
+    bool requireKillSwitch = false,
     String? awgTunnelName,
     String? awgConfigPath,
   }) async {
@@ -8060,7 +7928,7 @@ class _FakeWindowsServiceClient extends WindowsServiceClient {
   }
 
   @override
-  Future<TrosServiceStatus> stopCore() async {
+  Future<TrosServiceStatus> stopCore({String? runToken}) async {
     stopCalls++;
     running = false;
     return TrosServiceStatus(

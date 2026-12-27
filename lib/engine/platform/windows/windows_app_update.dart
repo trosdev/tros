@@ -21,7 +21,7 @@ class WindowsAppUpdate {
   static String? get registeredDirectory {
     if (!Platform.isWindows) return null;
     final path = WindowsRegistryFfi.readString(
-      _uninstallKey, 'InstallLocation', machine: true,
+      _uninstallKey, 'InstallLocation', root: WindowsRegistryFfi.hkeyLocalMachine,
     );
     return path == null || path.isEmpty ? null : p.normalize(path);
   }
@@ -134,7 +134,7 @@ class WindowsAppUpdate {
     // Inno needs the original, unelevated token to start the new client.
     if (_isAdmin() != 0) throw const UpdateFailure(UpdateIssue.elevated);
     final displayVersion = WindowsRegistryFfi.readString(
-      _uninstallKey, 'DisplayVersion', machine: true,
+      _uninstallKey, 'DisplayVersion', root: WindowsRegistryFfi.hkeyLocalMachine,
     ) ?? '';
     final registered = updateVersion(displayVersion);
     if (registered == null || setup.offer.version <= registered) {
