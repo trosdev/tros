@@ -35,18 +35,31 @@ void main() {
   });
 
   test('only an uploaded x64 installer with both companions is eligible', () {
-    final unsigned = release('v0.9.0');
-    (unsigned['assets'] as List).removeAt(0);
+    final previous = updateVersion('0.3.0-beta+5')!;
+    const tag = 'v0.4.0-beta';
+    final exe = UpdateOffer.installerName(tag);
+    for (final suffix in ['', '.sha256', '.sig']) {
+      final incomplete = release(tag);
+      final assets = incomplete['assets'] as List;
+      final asset = assets.singleWhere((a) => a['name'] == '$exe$suffix');
+      asset['state'] = 'starter';
+      expect(source.select([incomplete], previous), isNull, reason: 'Pending $exe$suffix');
+      assets.remove(asset);
+      expect(source.select([incomplete], previous), isNull, reason: 'Missing $exe$suffix');
+    }
+    final duplicate = release(tag);
+    final assets = duplicate['assets'] as List;
+    assets.add(assets.singleWhere((a) => a['name'] == exe));
+    expect(source.select([duplicate], previous), isNull);
     final highest = source.select([
       release('v0.3.0-beta'),
-      release('v0.4.0-beta'),
+      release(tag),
       release('v0.3.9'),
       release('v0.5.0', draft: true),
       release('v0.6.0', name: 'tros-v0.6.0-windows-arm64-setup.exe'),
       release('v0.7.0', name: 'tros-v0.7.0-windows-x64.zip'),
       release('v0.8.0', name: 'tros-v0.8.0-windows-x64-setup.exe.sig'),
-      unsigned,
-    ], current);
+    ], previous);
     expect(highest?.filename, 'tros-v0.4.0-beta-windows-x64-setup.exe');
   });
 
@@ -62,7 +75,7 @@ void main() {
     final algorithm = Ed25519();
     final pair = await algorithm.newKeyPair();
     final public = await pair.extractPublicKey();
-    final service = AppUpdateService.forTesting(current, base64Encode(public.bytes));
+    final service = AppUpdateService.forTesting(updateVersion('0.3.0-beta+5')!, base64Encode(public.bytes));
     addTearDown(service.close);
     final bytes = [1, 2, 3, 4];
     await file.writeAsBytes(bytes);
@@ -79,17 +92,17 @@ void main() {
     final denied = throwsA(isA<UpdateFailure>().having(
       (e) => e.issue, 'reason', UpdateIssue.integrity,
     ));
-    final valid = await signed('v0.3.0-beta');
+    final valid = await signed('v0.4.0-beta');
     await service.verify(prefs, valid);
-    final other = await signed('v0.4.0-beta');
+    final other = await signed('v0.4.1-beta');
     await expectLater(service.verify(prefs,
         VerifiedSetup(other.offer, file, hash, valid.signature)), denied);
     await expectLater(service.verify(prefs, await signed('v0.1.0')), denied);
-    await expectLater(service.verify(prefs, await signed('v0.2.0-beta+99')), denied);
+    await expectLater(service.verify(prefs, await signed('v0.3.0-beta+99')), denied);
     await file.writeAsBytes([1, 2, 3, 5]);
     await expectLater(service.verify(prefs, valid), denied);
     await file.writeAsBytes(bytes);
-    await prefs.setString('tros.update.verified.v1', 'v0.4.0-beta');
+    await prefs.setString('tros.update.verified.v1', 'v0.4.1-beta');
     await expectLater(service.verify(prefs, valid), denied);
   });
 }

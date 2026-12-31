@@ -24,59 +24,146 @@ class EchoEndpoint {
     if (port == null || port < 1024 || port > 65535) return null;
     return EchoEndpoint._(InternetAddress(parts.first), port);
   }
+}
 
-  /// Optional user-owned UDP echo responder. A timeout counts only once
-  /// send succeeded. A local bind error or cancellation is never packet loss.
-  Future<bool?> test(bool native, Future<void> cancel) async {
-    final socket = await RawDatagramSocket.bind(
-      InternetAddress(native ? XrayTunPlan.address : '172.19.0.1'),
-      0,
-      reuseAddress: false,
+/// One reader per socket. Late replies have to match both the peer and
+/// a fresh nonce. Never retain cancellation callbacks between samples.
+class EchoSocket {
+  EchoSocket(this.source, this.address, this.port);
+  final InternetAddress source, address;
+  final int port;
+  RawDatagramSocket? _socket;
+  Completer<EchoReading?>? _pending;
+  bool _closed = false;
+  bool get ready => _socket != null;
+  void close() {
+    _closed = true;
+    _reset();
+  }
+
+  void _reset() {
+    final s = _socket;
+    _socket = null;
+    s?.close();
+    if (_pending?.isCompleted == false) _pending!.complete(null);
+  }
+
+  Uint8List? _nonce;
+  final _watch = Stopwatch();
+  Future<EchoReading?> probe(
+    Future<void> cancel, {
+    Duration timeout = const Duration(milliseconds: 1500),
+  }) async {
+    if (_closed || _pending != null) return null;
+    final result = Completer<EchoReading?>();
+    _pending = result;
+    unawaited(
+      cancel.then((_) {
+        if (_pending == result) _reset();
+      }),
     );
-    unawaited(cancel.then((_) => socket.close()));
     try {
-      socket.writeEventsEnabled = false;
-      final random = Random.secure();
-      final payload = Uint8List.fromList(
-        List.generate(24, (_) => random.nextInt(256)),
+      if (_socket == null) {
+        final s = await RawDatagramSocket.bind(source, 0, reuseAddress: false);
+        if (_closed || result.isCompleted) {
+          s.close();
+          return null;
+        }
+        _socket = s;
+        s.writeEventsEnabled = false;
+        s.listen(
+          (event) {
+            if (s != _socket || event != RawSocketEvent.read) return;
+            final reply = s.receive();
+            if (reply != null &&
+                _pending?.isCompleted == false &&
+                reply.port == port &&
+                reply.address.address == address.address &&
+                listEquals(_nonce, reply.data)) {
+              _pending!.complete(
+                EchoReading.received(max(1, _watch.elapsedMilliseconds)),
+              );
+            }
+          },
+          onError: (Object _) {
+            if (s == _socket) _reset();
+          },
+          onDone: () {
+            if (s == _socket) _reset();
+          },
+        );
+      }
+      final rng = Random.secure();
+      final bytes = Uint8List.fromList(
+        List.generate(24, (_) => rng.nextInt(256)),
       );
-      if (socket.send(payload, address, port) != payload.length) return null;
-      await socket
-          .where((evt) => evt == RawSocketEvent.read)
-          .map((_) => socket.receive())
-          .firstWhere(
-            (d) =>
-                d != null &&
-                d.address.address == address.address &&
-                d.port == port &&
-                listEquals(payload, d.data),
-          )
-          .timeout(const Duration(milliseconds: 1500));
-      return true;
-    } on TimeoutException {
-      return false;
+      _nonce = bytes;
+      _watch
+        ..reset()
+        ..start();
+      if (_socket!.send(bytes, address, port) != bytes.length) {
+        _reset();
+        return null;
+      }
+      return await result.future.timeout(
+        timeout,
+        onTimeout: () => const EchoReading.timeout(),
+      );
+    } on SocketException {
+      _reset();
+      return null;
     } finally {
-      socket.close();
+      _watch.stop();
+      _pending = null;
+      _nonce = null;
     }
   }
 }
 
-typedef DiagnosticSample =
-    Future<({HostCounters host, int? path, bool? echo, bool failed})> Function(
-      Future<void> cancel,
-    );
+class DiagnosticResult {
+  const DiagnosticResult({
+    required this.host,
+    this.path,
+    this.echo,
+    this.reused,
+    this.failed = false,
+    this.dns,
+    this.tls,
+    this.connect,
+  });
+  final HostCounters host;
+  final int? path, dns, tls, connect;
+  final EchoReading? echo, reused;
+  final bool failed;
+}
 
-DiagnosticSample sampleNetwork({
-  required DiagnosticSetup setup,
-  required Future<Map<String, dynamic>?> Function() getCounters,
-  required String testUrl,
-  EchoEndpoint? echo,
-}) {
-  return (cancel) async {
+typedef DiagnosticSample = Future<DiagnosticResult> Function(
+  Future<void> cancel,
+);
+
+class NetworkSampler {
+  NetworkSampler({
+    required this.setup,
+    required this.getCounters,
+    required this.testUrl,
+    this.echo,
+  });
+  final DiagnosticSetup setup;
+  final Future<Map<String, dynamic>?> Function() getCounters;
+  final String testUrl;
+  final EchoEndpoint? echo;
+  EchoSocket? _persistent;
+  bool _closed = false;
+  void close() {
+    _closed = true;
+    _persistent?.close();
+  }
+
+  Future<DiagnosticResult> sample(Future<void> cancel) async {
     HostCounters host = const HostCounters();
     bool failed = false;
-    int? path;
-    bool? echoed;
+    int? path, dns, tls, connect;
+    EchoReading? fresh, reused;
     Future<void> readHost() async {
       try {
         host = HostCounters.fromJson(await getCounters());
@@ -86,26 +173,63 @@ DiagnosticSample sampleNetwork({
     Future<void> probe() async {
       final clock = Stopwatch()..start();
       try {
-        await XrayTunProbe.checkPath(testUrl, cancel, native: setup.native);
+        await XrayTunProbe.checkPath(
+          testUrl,
+          cancel,
+          native: setup.native,
+          onDns: (ms) => dns = ms,
+          onConnect: (ms) => connect = ms,
+          onTls: (ms) => tls = ms,
+        );
         path = max(1, clock.elapsedMilliseconds);
       } catch (_) {
         failed = true;
       }
     }
 
-    Future<void> testEcho() async {
+    Future<void> testEcho(EchoEndpoint endpoint) async {
+      if (_closed) return;
+      EchoSocket open() => EchoSocket(
+        InternetAddress(setup.native ? XrayTunPlan.address : '172.19.0.1'),
+        endpoint.address,
+        endpoint.port,
+      );
+      final warm = _persistent ??= open();
+      // The first datagram opens the flow. Only classify subsequent sends
+      // from that same socket as reused. No traffic outside the TUN binding.
+      if (!warm.ready) {
+        fresh = await warm.probe(cancel);
+        return;
+      }
+      final one = open();
       try {
-        echoed = await echo?.test(setup.native, cancel);
-      } catch (_) {}
+        final results = await Future.wait([
+          one.probe(cancel),
+          warm.probe(cancel),
+        ]);
+        fresh = results[0];
+        reused = results[1];
+      } finally {
+        one.close();
+      }
     }
 
     await Future.wait([
       readHost(),
       if (setup.managed) probe(),
-      if (setup.managed && setup.fullTunnel && echo != null) testEcho(),
+      if (setup.managed && setup.fullTunnel && echo != null) testEcho(echo!),
     ]);
-    return (host: host, path: path, echo: echoed, failed: failed);
-  };
+    return DiagnosticResult(
+      host: host,
+      path: path,
+      echo: fresh,
+      reused: reused,
+      failed: failed,
+      dns: dns,
+      connect: connect,
+      tls: tls,
+    );
+  }
 }
 
 /// A bounded, user-started measurement. One in-flight sample at a time.
@@ -115,10 +239,12 @@ class DiagnosticRun {
     required this.setup,
     required this.sample,
     required this.onUpdate,
+    this.onStop,
     Duration Function()? elapsed,
   }) : _externalClock = elapsed;
   final DiagnosticSetup setup;
   final DiagnosticSample sample;
+  final void Function()? onStop;
   final void Function(NetworkReport report) onUpdate;
   final Duration Function()? _externalClock;
   final _watch = Stopwatch();
@@ -178,6 +304,10 @@ class DiagnosticRun {
           path: result.path,
           failed: result.failed,
           echo: result.echo,
+          reused: result.reused,
+          dns: result.dns,
+          connect: result.connect,
+          tls: result.tls,
         ),
       );
       _previous = result.host;
@@ -210,6 +340,7 @@ class DiagnosticRun {
     _timer?.cancel();
     final pending = _pending;
     if (pending != null && !pending.isCompleted) pending.complete();
+    onStop?.call();
     if (notify) _emit(end);
   }
 }

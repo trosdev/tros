@@ -20,26 +20,45 @@ import (
 // packet capture, list of remote addresses or client-selected ping targets.
 type diagnosticSampler struct {
 	mu   sync.Mutex
+	wlan sync.Mutex
 	last time.Time
 }
 
+// The WLAN service may be unavailable or slow. Admit at most one call and
+// never let a stalled driver prevent the next host or socket observation.
+func (s *diagnosticSampler) wirelessSnapshot(query func() *wifiReading) <-chan *wifiReading {
+	if !s.wlan.TryLock() {
+		return nil
+	}
+	result := make(chan *wifiReading, 1)
+	go func() {
+		defer s.wlan.Unlock()
+		result <- query()
+	}()
+	return result
+}
+
 type sampleRequest struct {
-	Session string `json:"session"`
-	PID     int    `json:"pid"`
-	Gateway bool   `json:"gateway"`
-	Peer    string `json:"peer"` // only a filter for sockets already owned by the core
-	Port    uint16 `json:"port"`
+	Session  string `json:"session"`
+	PID      int    `json:"pid"`
+	Gateway  bool   `json:"gateway"`
+	Wireless bool   `json:"wireless"`
+	Peer     string `json:"peer"` // only a filter for sockets already owned by the core
+	Port     uint16 `json:"port"`
 }
 
 type networkSnapshot struct {
-	SystemTicks *uint64 `json:"systemTicks,omitempty"`
-	IdleTicks   *uint64 `json:"idleTicks,omitempty"`
-	CoreTicks   *uint64 `json:"coreTicks,omitempty"`
-	WorkingSet  *uint64 `json:"workingSet,omitempty"`
-	TcpOut      *uint64 `json:"tcpOut,omitempty"`
-	TcpRetrans  *uint64 `json:"tcpRetrans,omitempty"`
-	GatewayMs   *uint32 `json:"gatewayMs,omitempty"`
-	ServerMs    *uint32 `json:"serverMs,omitempty"`
+	SystemTicks *uint64      `json:"systemTicks,omitempty"`
+	IdleTicks   *uint64      `json:"idleTicks,omitempty"`
+	CoreTicks   *uint64      `json:"coreTicks,omitempty"`
+	WorkingSet  *uint64      `json:"workingSet,omitempty"`
+	TcpOut      *uint64      `json:"tcpOut,omitempty"`
+	TcpRetrans  *uint64      `json:"tcpRetrans,omitempty"`
+	GatewayMs   *uint32      `json:"gatewayMs,omitempty"`
+	ServerMs    *uint32      `json:"serverMs,omitempty"`
+	SocketMs    []uint32     `json:"socketMs,omitempty"`
+	SocketMax   *uint32      `json:"socketMaxMs,omitempty"`
+	Wireless    *wifiReading `json:"wifi,omitempty"`
 }
 
 func (s *diagnosticSampler) handler(m *CoreManager) http.HandlerFunc {
@@ -75,11 +94,26 @@ func (s *diagnosticSampler) handler(m *CoreManager) http.HandlerFunc {
 		}
 		s.last = time.Now()
 		result := cpuAndTraffic(status.PIDs)
+		var quality <-chan *wifiReading
+		if req.Wireless {
+			quality = s.wirelessSnapshot(readWifi)
+		}
 		if req.Gateway && !status.StrictPrivacy && !status.KillSwitch {
 			result.GatewayMs = measureGateway()
 		}
 		if peer, err := netip.ParseAddr(req.Peer); err == nil && peer.Is4() && req.Port != 0 && r.Context().Err() == nil {
-			result.ServerMs = measurePeer(r.Context(), status.PIDs, peer, req.Port)
+			samples := measurePeer(r.Context(), status.PIDs, peer, req.Port)
+			if samples != nil {
+				result.ServerMs, result.SocketMs, result.SocketMax = &samples.median, samples.rtts, &samples.high
+			}
+		}
+		if quality != nil {
+			select {
+			case result.Wireless = <-quality:
+			case <-time.After(150 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
 		}
 		if !m.mu.TryLock() {
 			w.WriteHeader(http.StatusConflict)
@@ -255,12 +289,12 @@ func ownedRows(pids []int, peer netip.Addr, port uint16) []tcpRow {
 
 // TcpConnectionEstatsPath = 3. PATH_ROD_v0 is 40 ULONGs, SampleRtt,
 // SmoothedRtt and CountRtt are fields 26, 27 and 32 (zero based).
-func readPath(row tcpRow) (enabled bool, count, ms uint32, ok bool) {
+func readPath(row tcpRow) (enabled bool, count, ms, peak uint32, ok bool) {
 	var rw byte
 	var rod [40]uint32
 	rc, _, _ := getPathStats.Call(uintptr(unsafe.Pointer(&row)), 3, uintptr(unsafe.Pointer(&rw)), 0, 1,
 		0, 0, 0, uintptr(unsafe.Pointer(&rod)), 0, unsafe.Sizeof(rod))
-	return rw != 0, rod[32], rod[27], rc == 0
+	return rw != 0, rod[32], rod[26], rod[29], rc == 0
 }
 func setPath(row tcpRow, enable byte) bool {
 	rc, _, _ := setPathStats.Call(uintptr(unsafe.Pointer(&row)), 3, uintptr(unsafe.Pointer(&enable)), 0, 1, 0)
@@ -269,19 +303,25 @@ func setPath(row tcpRow, enable byte) bool {
 
 // Observe a bounded window on existing IPv4 connections. Never connect to
 // the peer. Undo only per-socket counters that we enabled, including cancel.
-func measurePeer(ctx context.Context, pids []int, peer netip.Addr, port uint16) *uint32 {
+func measurePeer(ctx context.Context, pids []int, peer netip.Addr, port uint16) *socketSamples {
 	return samplePaths(ctx, func() []tcpRow { return ownedRows(pids, peer, port) }, readPath, setPath, 550*time.Millisecond)
 }
 
-func samplePaths(ctx context.Context, rows func() []tcpRow, read func(tcpRow) (bool, uint32, uint32, bool),
-	set func(tcpRow, byte) bool, window time.Duration) *uint32 {
+type socketSamples struct {
+	rtts         []uint32
+	median, high uint32
+}
+
+func samplePaths(ctx context.Context, rows func() []tcpRow, read func(tcpRow) (bool, uint32, uint32, uint32, bool),
+	set func(tcpRow, byte) bool, window time.Duration) *socketSamples {
 	before := make(map[tcpRow]uint32)
+	oldHigh := make(map[tcpRow]uint32)
 	enabled := make(map[tcpRow]bool)
 	for _, r := range rows() {
 		if len(before) >= 64 || ctx.Err() != nil {
 			break
 		}
-		on, count, _, ok := read(r)
+		on, count, _, peak, ok := read(r)
 		if !ok {
 			continue
 		}
@@ -293,6 +333,7 @@ func samplePaths(ctx context.Context, rows func() []tcpRow, read func(tcpRow) (b
 			count = 0
 		}
 		before[r] = count
+		oldHigh[r] = peak
 	}
 	if len(before) == 0 {
 		return nil
@@ -302,6 +343,7 @@ func samplePaths(ctx context.Context, rows func() []tcpRow, read func(tcpRow) (b
 	case <-time.After(window):
 	}
 	var rtts []uint32
+	var high uint32
 	after := rows()
 	if after == nil && len(enabled) > 0 {
 		// If Windows resized the table while reading it, retry the ownership
@@ -313,18 +355,22 @@ func samplePaths(ctx context.Context, rows func() []tcpRow, read func(tcpRow) (b
 		if !tracked {
 			continue
 		}
-		on, count, ms, ok := read(r)
+		on, count, ms, peak, ok := read(r)
 		if enabled[r] {
 			set(r, 0)
 		}
 		if ok && on && count > n && ms < 60000 {
 			rtts = append(rtts, ms)
+			high = max(high, ms)
+			// A maximum from an already enabled counter may predate this test.
+			if peak < 60000 && (enabled[r] || peak > oldHigh[r]) {
+				high = max(high, peak)
+			}
 		}
 	}
 	if len(rtts) == 0 || ctx.Err() != nil {
 		return nil
 	}
 	slices.Sort(rtts)
-	median := rtts[len(rtts)/2]
-	return &median
+	return &socketSamples{rtts, rtts[(len(rtts)-1)/2], high}
 }

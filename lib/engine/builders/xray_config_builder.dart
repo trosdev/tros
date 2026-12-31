@@ -21,7 +21,8 @@ import '../platform/windows/xray_tun_probe.dart';
 /// + VLESS Encryption + TLS Fragmentation dialerProxy + split Direct/Remote DNS
 /// + StatsService API. Zero silent direct leaks.
 class XrayConfigBuilder implements CoreConfigBuilder {
-  const XrayConfigBuilder({this.tunPlan, this.versionText});
+  const XrayConfigBuilder({this.tunPlan, this.versionText, this.preview = false});
+  final bool preview;
   final String? versionText;
 
   // The orchestrator resolves Auto using the installed binaries. Never
@@ -54,6 +55,7 @@ class XrayConfigBuilder implements CoreConfigBuilder {
       settings: settings,
       rules: rules,
       hasChainOrPool: chain?.isNotEmpty == true || autoSelectPool?.isMultiNode == true,
+      chain: chain, hasPool: autoSelectPool?.isMultiNode == true,
       nativeInstalled: false,
     );
     if (plan.blocked) throw UnsupportedError(plan.reason!);
@@ -69,7 +71,28 @@ class XrayConfigBuilder implements CoreConfigBuilder {
     final isTunBacked = plan.bridge;
     final fake = plan.native && settings.dnsMode == DnsMode.fakeIp;
     final dual = plan.native && settings.ipv6Mode != Ipv6Mode.disable;
-    final probeHost = XrayTunProbe.target(settings.connectionTestUrl).host;
+    final native = settings.nativeTun;
+    if (plan.native) {
+      // Pin the transport address only. The REALITY handshake keeps its SNI.
+      ServerProfile pinned(ServerProfile p) {
+        final ip = native.serverIp(p.address);
+        if (ip == null) {
+          if (preview && p.address == '••••••••.encrypted') {
+            return p; // redacted protected preview only
+          }
+          throw UnsupportedError('Xray TUN: missing server IPv4');
+        }
+        return ip == p.address ? p : p.copyWith(
+          address: ip, sni: p.sni.isEmpty ? p.address : p.sni);
+      }
+      profile = pinned(profile);
+      if (chain != null) {
+        chain = ChainContext(
+          entryHop: chain.entryHop == null ? null : pinned(chain.entryHop!),
+          exitHop: chain.exitHop == null ? null : pinned(chain.exitHop!),
+        );
+      }
+    }
     final lanBypass = rules.where((r) => r.builtInKey == BuiltInRuleKeys.lan)
         .firstOrNull?.enabled ?? settings.bypassLan;
     final pwd = settings.effectiveProxyPassword;
@@ -105,19 +128,9 @@ class XrayConfigBuilder implements CoreConfigBuilder {
             'dns', 'misconfigtun',
           ],
         },
-        if (settings.sniffingEnabled)
-          'sniffing': {
-            'enabled': true,
-            'destOverride': [if (fake) 'fakedns', 'http', 'tls', 'quic'],
-            'routeOnly': !fake,
-          },
       });
     } else if (isTunBacked) {
-      // In TUN mode, sing-box pre-core owns all user-facing inbounds (TUN,
-      // optional local mixed, authenticated LAN sharing, and direct port) and
-      // already performs 100% of sniffing/routing/FakeIP reverse-mapping.
-      // Omitting redundant Xray sniffing here eliminates the ~200ms per-flow
-      // UDP sniffing stall on the internal loopback SOCKS5 bridge.
+      // The compatibility bridge already handles all sniffing and FakeIP.
       inbounds.add({
         'tag': 'socks-in',
         'port': InboundsHelper.xrayTunBridgePort(settings),
@@ -125,9 +138,13 @@ class XrayConfigBuilder implements CoreConfigBuilder {
         'protocol': 'socks',
         'settings': {'auth': 'noauth', 'udp': true, 'ip': '127.0.0.1'},
       });
-    } else {
+    }
+    if (!isTunBacked && (!plan.native || settings.isLocalProxyActive)) {
       final socksPort = settings.mixedPort;
       final httpPort = settings.mixedPort + 1;
+      if (plan.native && (socksPort == controlPort || httpPort == controlPort)) {
+        throw UnsupportedError('Xray TUN: proxy port conflicts with stats');
+      }
 
       inbounds.addAll([
         {
@@ -139,6 +156,7 @@ class XrayConfigBuilder implements CoreConfigBuilder {
             'auth': settings.requireLocalProxyAuth ? 'password' : 'noauth',
             if (settings.requireLocalProxyAuth) 'accounts': authAccounts,
             'udp': true,
+            if (plan.native) 'ip': '127.0.0.1',
           },
           'sniffing': sniffingBlock,
         },
@@ -670,7 +688,7 @@ class XrayConfigBuilder implements CoreConfigBuilder {
 
     if (plan.native) {
       routingRules.add({
-        'inboundTag': ['tun-in'],
+        'inboundTag': ['tun-in', if (settings.isLocalProxyActive) ...['socks-in', 'http-in']],
         'outboundTag': defaultDirect ? 'direct' : effectiveProxyTag,
       });
     } else if (defaultDirect) {
@@ -709,16 +727,54 @@ class XrayConfigBuilder implements CoreConfigBuilder {
     final String effectiveQueryStrategy;
 
     if (plan.native) {
-      final remote = _normalizeXrayDns(settings.remoteDns);
-      // The health check must receive a real A record even with FakeDNS.
-      dnsServers = fake ? [
-        {
-          'address': remote,
-          'domains': ['full:$probeHost', ...DnsConfigCatalog.fakeIpStunBypassDomains.map((d) => 'full:$d')],
-          'skipFallback': true,
-        },
-        'fakedns',
-      ] : [remote];
+      // Only compiled rules determine whether payload inspection is needed,
+      // including built-in lists, QUIC blocks and suspended exceptions.
+      final payload = routingRules.any((r) =>
+          r.containsKey('domain') || r.containsKey('protocol'));
+      if (!settings.sniffingEnabled && (payload || fake)) {
+        throw UnsupportedError('Xray TUN: traffic inspection is disabled');
+      }
+      // HTTP and SOCKS supply their own destinations, never synthetic TUN IPs.
+      for (final inbound in inbounds.skip(1)) {
+        if (inbound['tag'] == 'api-in') continue;
+        if (!payload) inbound.remove('sniffing');
+      }
+      if (fake || payload) {
+        inbounds.first['sniffing'] = {
+          'enabled': true,
+          'destOverride': [
+            if (fake) 'fakedns',
+            if (payload) ...['http', 'tls', 'quic'],
+          ],
+          if (!payload) 'metadataOnly': true,
+          'routeOnly': !fake,
+        };
+      }
+      final servers = {
+        _normalizeXrayDns(settings.remoteDns),
+        if (native.backupDns.isNotEmpty) _normalizeXrayDns(native.backupDns),
+      };
+      final timeout = native.timeoutMs > 0 ? native.timeoutMs :
+          servers.length > 1 ? 1600 : 0;
+      final domains = <String>{
+        'full:${XrayTunProbe.target(settings.connectionTestUrl).host}',
+        if (native.backupProbe.isNotEmpty)
+          'full:${XrayTunProbe.target(native.backupProbe).host}',
+        for (final d in DnsConfigCatalog.fakeIpStunBypassDomains) 'full:$d',
+        for (final d in native.realDomains) 'domain:$d',
+      };
+      dnsServers = [
+        for (final upstream in servers)
+          if (fake || timeout > 0)
+            {
+              'address': upstream,
+              if (timeout > 0) 'timeoutMs': timeout,
+              if (fake) 'domains': domains.toList(),
+              if (fake) 'skipFallback': true,
+            }
+          else upstream,
+        if (fake) 'fakedns',
+      ];
       effectiveQueryStrategy = !dual ? 'UseIPv4' : switch (settings.effectiveRemoteDnsStrategy) {
         'ipv4_only' => 'UseIPv4',
         'ipv6_only' => 'UseIPv6',
@@ -813,6 +869,8 @@ class XrayConfigBuilder implements CoreConfigBuilder {
       ],
       'dns': {
         if (plan.native) 'disableFallbackIfMatch': true,
+        if (plan.native && native.parallelDns && native.backupDns.isNotEmpty)
+          'enableParallelQuery': true,
         'tag': 'dns-internal',
         'servers': dnsServers,
         'queryStrategy': effectiveQueryStrategy,
@@ -1006,9 +1064,10 @@ class XrayConfigBuilder implements CoreConfigBuilder {
       case VpnProtocol.vless:
         // The udp443 suffix is client-side only. Preserve the server's
         // Vision flow, unless the user explicitly blocks QUIC.
-        final effectiveFlow = (p.flow == 'xtls-rprx-vision' &&
-                settings.blockQuicMode != BlockQuicMode.always)
-            ? 'xtls-rprx-vision-udp443'
+        // Xray negotiates XUDP itself. Do not mix Vision with multiplex.
+        const vision = 'xtls-rprx-vision';
+        final effectiveFlow = p.flow == vision || p.flow == '$vision-udp443'
+            ? settings.blockQuicMode == BlockQuicMode.always ? vision : '$vision-udp443'
             : p.flow;
         return endpoint('vless', user: {
           'id': p.uuidOrPassword,
@@ -1291,6 +1350,12 @@ class XrayConfigBuilder implements CoreConfigBuilder {
   static List<String> _processNames(List<String> values) {
     final names = <String>{};
     for (final raw in values) {
+      if (RoutingRule.isProcessPath(raw)) {
+        final path = RoutingRule.processPattern(raw);
+        if (path.isEmpty) throw const FormatException('Xray: invalid process path');
+        names.add(path);
+        continue;
+      }
       final name = RoutingRule.processBasename(raw)
           .replaceFirst(RegExp(r'\.exe$', caseSensitive: false), '');
       if (name.isEmpty) continue;

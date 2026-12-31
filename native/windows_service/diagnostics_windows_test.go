@@ -104,14 +104,19 @@ func TestDiagnosticCountersRespectPreexistingStateAndCancellation(t *testing.T) 
 		ctx, cancel := context.WithCancel(context.Background())
 		rows := []tcpRow{{Owner: 1}, {Owner: 2}, {Owner: 3}}
 		var calls []byte
-		read := func(r tcpRow) (bool, uint32, uint32, bool) {
+		reads := map[uint32]int{}
+		read := func(r tcpRow) (bool, uint32, uint32, uint32, bool) {
 			if r.Owner == 3 {
-				return false, 0, 0, false
+				return false, 0, 0, 0, false
 			}
-			if len(calls) == 0 {
-				return r.Owner == 2, 0, 0, true
+			reads[r.Owner]++
+			if reads[r.Owner] == 1 {
+				return r.Owner == 2, 0, 0, 4000, true
 			}
-			return true, 1, 25, true
+			if r.Owner == 2 {
+				return true, 1, 39, 4000, true
+			}
+			return true, 1, 25, 800, true
 		}
 		set := func(r tcpRow, value byte) bool {
 			if r.Owner != 1 {
@@ -128,7 +133,7 @@ func TestDiagnosticCountersRespectPreexistingStateAndCancellation(t *testing.T) 
 		if len(calls) != 2 || calls[0] != 1 || calls[1] != 0 {
 			t.Fatal("stats not restored", calls)
 		}
-		if cancelled && got != nil || !cancelled && (got == nil || *got != 25) {
+		if cancelled && got != nil || !cancelled && (got == nil || got.median != 25 || got.high != 800 || len(got.rtts) != 2 || got.rtts[1] != 39) {
 			t.Fatalf("wrong result %v", got)
 		}
 	}
@@ -149,11 +154,11 @@ func TestDiagnosticCountersRecheckOwnerAfterTableChange(t *testing.T) {
 			}
 			return []tcpRow{final}
 		}
-		read := func(row tcpRow) (bool, uint32, uint32, bool) {
+		read := func(row tcpRow) (bool, uint32, uint32, uint32, bool) {
 			if row != original {
 				t.Fatal("read an unrelated connection")
 			}
-			return n > 1, 1, 12, true
+			return n > 1, 1, 12, 12, true
 		}
 		var resets int
 		set := func(row tcpRow, b byte) bool {

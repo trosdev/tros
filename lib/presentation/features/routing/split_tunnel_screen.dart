@@ -139,8 +139,14 @@ class _SplitTunnelScreenState extends ConsumerState<SplitTunnelScreen> {
     final raw = _appInputCtrl.text.trim();
     if (raw.isEmpty) return;
     final parts = raw.split(RegExp(r'[\r\n,;]+'));
+    if (parts.any((p) => p.trim().isNotEmpty && RoutingRule.processPattern(p).isEmpty)) {
+      _flash(TrosStrings.of(context).isEn
+          ? 'Use an .exe name, full path or a folder ending in /.'
+          : 'Укажите имя .exe, полный путь или папку с / в конце.');
+      return;
+    }
     await ref.read(trosProvider.notifier).addAppSplitEntries(parts);
-    _appInputCtrl.clear();
+    if (mounted) _appInputCtrl.clear();
   }
 
   Future<void> _browseExeFile() async {
@@ -158,7 +164,9 @@ class _SplitTunnelScreenState extends ConsumerState<SplitTunnelScreen> {
       ],
     );
     if (path == null) return;
-    final norm = RoutingRule.processBasename(path);
+    if (!mounted) return;
+    final native = ref.read(trosProvider).settings.effectiveForCore.xrayTunMode == XrayTunMode.native;
+    final norm = native ? RoutingRule.processPattern(path) : RoutingRule.processBasename(path);
     if (norm.isNotEmpty) {
       await ref.read(trosProvider.notifier).addAppSplitEntries([norm]);
     }
@@ -719,7 +727,10 @@ class _SplitTunnelScreenState extends ConsumerState<SplitTunnelScreen> {
                   onSubmitted: (_) => _addTypedApps(),
                   style: TrosTheme.monoStyle(context, size: 12.5),
                   decoration: InputDecoration(
-                    hintText: str.splitAppsInputHint,
+                    hintText: ref.watch(trosProvider.select((s) => s.settings.effectiveForCore.xrayTunMode)) ==
+                            XrayTunMode.native
+                        ? 'Discord.exe, C:/Games/Steam.exe, C:/Games/'
+                        : str.splitAppsInputHint,
                     isDense: true,
                   ),
                 ),

@@ -1,7 +1,6 @@
-import 'dart:io';
-
 import 'app_settings.dart';
-import 'dns_config.dart';
+import 'chain_config.dart';
+import 'native_tun_options.dart';
 import 'routing_policy.dart';
 import 'routing_rule.dart';
 import 'server_profile.dart';
@@ -49,24 +48,51 @@ class XrayTunPlan {
         !date.isBefore(DateTime.utc(2026, 12, 22));
   }
 
-  static bool publicV4(String host) {
-    final ip = InternetAddress.tryParse(host);
-    if (ip == null ||
-        ip.type != InternetAddressType.IPv4 ||
-        ip.address != host) {
+  static bool publicV4(String host) => NativeTunOptions.publicV4(host);
+
+  static bool supportsNode(ServerProfile p, AppSettings s) {
+    if (p.protocol != VpnProtocol.vless ||
+        p.security != SecurityType.reality ||
+        p.rawConfig != null ||
+        p.hasDetourChain ||
+        (!p.isProtected && s.nativeTun.serverIp(p.address) == null)) {
       return false;
     }
-    final bytes = ip.rawAddress;
-    final a = bytes[0], b = bytes[1];
-    return a != 0 &&
-        a != 10 &&
-        a != 127 &&
-        a < 224 &&
-        !(a == 100 && b >= 64 && b < 128) &&
-        !(a == 169 && b == 254) &&
-        !(a == 172 && b >= 16 && b <= 31) &&
-        !(a == 192 && (b == 168 || (b == 0 && bytes[2] == 0))) &&
-        !(a == 198 && (b == 18 || b == 19));
+    return p.transport == TransportType.tcp ||
+        (p.flow.isEmpty &&
+            (p.transport == TransportType.grpc ||
+                p.transport == TransportType.xhttp &&
+                    p.extraParams['xhttpExtra'] == null));
+  }
+
+  /// Explicitly validate every hop before letting the builder use dialerProxy.
+  /// A missing hop must never reduce a chain to an ordinary connection.
+  static bool supportsChain(
+    ServerProfile p,
+    AppSettings s,
+    ChainContext? chain,
+  ) {
+    if (chain == null ||
+        chain.isEmpty ||
+        s.strictPrivacy ||
+        s.chainEntryMode == ChainHopMode.warp ||
+        s.chainExitMode == ChainHopMode.warp ||
+        (s.chainEntryMode == ChainHopMode.profile &&
+            (!chain.hasEntry || s.chainEntryProfileId != chain.entryHop!.id)) ||
+        (s.chainExitMode == ChainHopMode.profile &&
+            (!chain.hasExit || s.chainExitProfileId != chain.exitHop!.id))) {
+      return false;
+    }
+    final ids = <String>{};
+    final targets = <String>{};
+    for (final hop in [?chain.entryHop, p, ?chain.exitHop]) {
+      if (!supportsNode(hop, s) ||
+          !ids.add(hop.id) ||
+          !targets.add('${s.nativeTun.serverIp(hop.address)}:${hop.port}')) {
+        return false;
+      }
+    }
+    return true;
   }
 
   static XrayTunPlan resolve({
@@ -75,6 +101,8 @@ class XrayTunPlan {
     required AppSettings settings,
     required List<RoutingRule> rules,
     required bool hasChainOrPool,
+    ChainContext? chain,
+    bool hasPool = false,
     required bool nativeInstalled,
   }) {
     final policy = RoutingPolicy(settings, rules);
@@ -94,20 +122,20 @@ class XrayTunPlan {
     XrayTunPlan unsupported(String ru, String english) =>
         XrayTunPlan._(bridge: auto, reason: en ? english : ru);
 
-    if (profile.protocol != VpnProtocol.vless ||
-        profile.security != SecurityType.reality ||
-        profile.transport != TransportType.tcp ||
-        (!profile.isProtected && !publicV4(profile.address)) ||
-        profile.rawConfig != null) {
+    if (!supportsNode(profile, settings)) {
       return unsupported(
-        'Нужен профиль VLESS + REALITY по TCP с IPv4-адресом сервера',
-        'Requires VLESS + REALITY over TCP with an IPv4 server address',
+        'Нужен VLESS + REALITY по TCP или gRPC/XHTTP без Vision. Для домена закрепите IPv4 в настройках Xray TUN.',
+        'Use VLESS + REALITY over TCP or gRPC/XHTTP without Vision. Pin an IPv4 for a hostname in Xray TUN settings.',
       );
     }
-    if (hasChainOrPool || settings.hasChainEnabled || profile.hasDetourChain) {
+    if (hasPool ||
+        ((hasChainOrPool ||
+                settings.hasChainEnabled ||
+                chain?.isNotEmpty == true) &&
+            !supportsChain(profile, settings, chain))) {
       return unsupported(
-        'Нужен один сервер без цепи и автовыбора',
-        'Select a single server without a chain or auto select',
+        'Нужны совместимые узлы VLESS + REALITY без WARP и балансировки. В строгом режиме выберите один сервер.',
+        'Use compatible VLESS + REALITY nodes without WARP or load balancing. Strict privacy requires one server.',
       );
     }
     if (settings.routingMode == RoutingMode.direct || policy.remoteSets) {
@@ -116,14 +144,27 @@ class XrayTunPlan {
         'Direct mode and .srs rules require compatible Xray TUN',
       );
     }
+    final domainSites =
+        policy.sites &&
+        settings.siteSplitEntries
+            .map(RoutingRule.normalizeSiteEntry)
+            .any((v) => v.isNotEmpty && !RoutingRule.isIpOrCidr(v));
+    bool inherited(String key, bool active) =>
+        active && !rules.any((r) => r.builtInKey == key);
     if (!settings.sniffingEnabled &&
-        (policy.sites ||
+        (domainSites ||
             policy.active.any(
               (r) =>
                   r.matchType == RuleMatchType.domainSuffix ||
-                  r.matchType == RuleMatchType.domainKeyword,
+                  r.matchType == RuleMatchType.domainKeyword ||
+                  const {
+                    BuiltInRuleKeys.ru,
+                    BuiltInRuleKeys.ads,
+                    BuiltInRuleKeys.microsoft,
+                  }.contains(r.builtInKey),
             ) ||
-            settings.blockAds ||
+            inherited(BuiltInRuleKeys.ads, settings.blockAds) ||
+            inherited(BuiltInRuleKeys.ru, settings.bypassRu) ||
             settings.dnsMode == DnsMode.fakeIp ||
             settings.blockQuicMode == BlockQuicMode.always)) {
       return unsupported(
@@ -137,23 +178,26 @@ class XrayTunPlan {
         'Choose remote DNS to resolve IP addresses before routing.',
       );
     }
-    if (settings.isLocalProxyActive ||
-        settings.lanSharingEnabled ||
-        settings.isDirectPortActive) {
+    if (settings.lanSharingEnabled ||
+        settings.isDirectPortActive ||
+        settings.strictPrivacy && settings.isLocalProxyActive ||
+        settings.isLocalProxyActive &&
+            (settings.mixedPort < 1024 || settings.mixedPort >= 65535)) {
       return unsupported(
-        'Для локальных портов и общего доступа нужен совместимый режим',
-        'Local ports and LAN sharing require compatibility mode',
+        'Отключите общий доступ и прямой порт. Для локального прокси выберите порт 1024–65534.',
+        'Disable sharing and the direct port. Use a local proxy port between 1024 and 65534.',
       );
     }
-    final dns = DnsConfigCatalog.parse(settings.remoteDns);
-    if (dns == null ||
-        !publicV4(dns.host) ||
-        !(dns.scheme == DnsScheme.https ||
-            dns.scheme == DnsScheme.tcp ||
-            (dns.scheme == DnsScheme.udp && (dns.port ?? 53) == 53))) {
+    if (!NativeTunOptions.resolver(settings.remoteDns) ||
+        !settings.nativeTun.valid ||
+        settings.nativeTun.backupDns.isNotEmpty &&
+            NativeTunOptions.sameResolver(
+              settings.nativeTun.backupDns,
+              settings.remoteDns,
+            )) {
       return unsupported(
-        'Нужен удалённый DNS по IPv4 (TCP, HTTPS или UDP 53)',
-        'Requires remote DNS over IPv4 (TCP, HTTPS or UDP 53)',
+        'Проверьте параметры Xray TUN. Нужны разные DNS по IPv4 (TCP, HTTPS или UDP 53).',
+        'Check Xray TUN settings. Use distinct IPv4 DNS servers (TCP, HTTPS or UDP 53).',
       );
     }
     if (settings.effectiveRemoteDnsStrategy == 'ipv6_only' ||

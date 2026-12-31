@@ -86,6 +86,8 @@ func (m *CoreManager) clearScopeLocked() {
 // Validate inside the service even while the GUI is in the tray. A route
 // transition has one retry, missing protection has no grace period.
 func (m *CoreManager) watchNative(run uint64, done <-chan struct{}, dual, protected bool) {
+	stopNotices := subscribeNativeChanges()
+	defer stopNotices()
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	missed := false
@@ -111,12 +113,17 @@ func (m *CoreManager) inspectNative(run uint64, protected, missed bool, routeErr
 		return false
 	}
 	err := m.checkProtectionLocked(protected)
+	routeFailure := err == nil && missed && routeErr != nil
 	if err == nil && missed {
 		err = routeErr
 	}
 	if err != nil {
 		m.lastError = fmt.Sprintf("Xray Native TUN: %v", err)
+		session := m.nativeSession
 		m.stopProcessesLocked()
+		if routeFailure {
+			m.recoverableSession = session
+		}
 		m.AddLog("SERVICE", m.lastError)
 		return false
 	}

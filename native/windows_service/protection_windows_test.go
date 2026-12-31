@@ -45,7 +45,7 @@ func TestNativeGuardRejectsInvalidProtectionImmediately(t *testing.T) {
 			if st := m.Status(); !st.KillSwitch || st.KillSwitchFilters != 0 || st.ProtectionVerified {
 				t.Fatalf("invalid policy reported as active: %+v", st)
 			}
-			if m.inspectNative(8, true, false, nil) || m.nativeSession != "" || m.Status().ProtectionVerified {
+			if m.inspectNative(8, true, false, nil) || m.nativeSession != "" || m.Status().ProtectionVerified || m.Status().RecoverableSession != "" {
 				t.Fatal("lost protection did not immediately stop the session")
 			}
 		})
@@ -65,7 +65,7 @@ func TestNativeGuardRouteChangeResumeAndStaleTicks(t *testing.T) {
 	if !m.inspectNative(31, true, false, missing) || m.inspectNative(31, true, true, missing) {
 		t.Fatal("two consecutive missing routes must stop the session")
 	}
-	if m.nativeSession != "" || !strings.Contains(m.lastError, missing.Error()) || !m.killSwitch.verified("") {
+	if m.nativeSession != "" || m.Status().RecoverableSession != "current" || !strings.Contains(m.lastError, missing.Error()) || !m.killSwitch.verified("") {
 		t.Fatal("route loss should preserve the block and the error")
 	}
 }
@@ -109,7 +109,7 @@ func TestGuardStopCrashAndDynamicServiceLifetime(t *testing.T) {
 func TestStrictTransportScope(t *testing.T) {
 	const cfg = `{"inbounds":[{"settings":{"gateway":["172.29.254.1/30"],"autoSystemWfpBlockLeak":["all","dns","misconfigtun"]}},{}],
  "outbounds":[{"protocol":"vless","tag":"proxy","settings":{"address":"203.0.113.42","port":443}},{"protocol":"dns"},{"protocol":"blackhole"}]}`
-	dual, server, err := nativeScope(strings.NewReader(cfg), true)
+	dual, _, server, err := nativeScope(strings.NewReader(cfg), true)
 	if err != nil || dual || !server.IP.Equal(net.ParseIP("203.0.113.42")) || server.Port != 443 {
 		t.Fatal("bad scope", err)
 	}
@@ -117,7 +117,7 @@ func TestStrictTransportScope(t *testing.T) {
 		"all": "allexceptlan", "203.0.113.42": "private.example", "443": "0", "proxy": "direct", "blackhole": "freedom",
 		"vless": "socks", `{"protocol":"dns"}`: `{"protocol":"vless","tag":"proxy","settings":{"address":"192.0.2.1","port":443}}`,
 	} {
-		if _, _, err := nativeScope(strings.NewReader(strings.Replace(cfg, old, repl, 1)), true); err == nil {
+		if _, _, _, err := nativeScope(strings.NewReader(strings.Replace(cfg, old, repl, 1)), true); err == nil {
 			t.Errorf("accepted %s", repl)
 		}
 	}

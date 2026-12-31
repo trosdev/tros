@@ -130,7 +130,9 @@ class TrosAppState {
         if (serviceRegistered && serviceStatus.reachable && serviceStatus.elevated &&
             serviceStatus.version.isNotEmpty &&
             (!(native || settings.killSwitch && settings.killSwitchFirewallBlock) ||
-                serviceStatus.supportsNativeXrayTun))
+                serviceStatus.supportsNativeXrayTun) &&
+            (!native || !settings.effectiveForCore.isLocalProxyActive ||
+                serviceStatus.supportsNativePorts))
           SetupPart.service,
         for (final binary in coreBinaries)
           if (binary.isInstalled && binary.versionText != null &&
@@ -214,7 +216,7 @@ class TrosAppState {
       allProfiles: profiles,
       warpAccount: warpAccount,
     );
-    final pool = includeAutoSelectPool
+    var pool = includeAutoSelectPool
         ? AutoSelectPoolResolver.resolve(
             anchorProfile: profile,
             allProfiles: profiles,
@@ -231,6 +233,11 @@ class TrosAppState {
             warpAccount: warpAccount,
           )
         : null;
+    final initial = AutoSelectPoolResolver.nativeInitial(profile, settings, pool);
+    if (initial != null) {
+      profile = initial;
+      pool = null;
+    }
     final resolution = CoreSelectionEngine.resolve(
       profile: profile,
       settings: settings,
@@ -248,6 +255,7 @@ class TrosAppState {
             core: resolution.primaryCore, profile: profile, settings: effective,
             rules: settings.effectiveRulesForCore(rules),
             hasChainOrPool: pool?.isMultiNode == true || chain.isNotEmpty,
+            chain: chain, hasPool: pool?.isMultiNode == true,
             nativeInstalled: serviceStatus.supportsNativeXrayTun &&
                 coreBinaries.any((b) => b.readyForNativeXray),
           )
@@ -1139,12 +1147,17 @@ class TrosController extends Notifier<TrosAppState> {
     ServerProfile profile, {
     VpnCoreType? overrideCore,
   }) {
-    final pool = overrideCore == null
+    var pool = overrideCore == null
         ? _resolveAutoSelectPool(profile, state.settings)
         : null;
+    final initial = AutoSelectPoolResolver.nativeInitial(profile, state.settings, pool);
+    if (initial != null) {
+      profile = initial;
+      pool = null;
+    }
     final chainTarget = pool != null
         ? (pool.candidates
-                .where((c) => c.id == pool.initialProfileId)
+                .where((c) => c.id == pool?.initialProfileId)
                 .firstOrNull ??
             profile)
         : profile;
@@ -1414,7 +1427,7 @@ class TrosController extends Notifier<TrosAppState> {
 
   void _startAutoSelectLoop({bool runInitialSoon = false}) {
     _stopAutoSelectLoop();
-    if (!state.runtime.phase.isActive ||
+    if (state.runtime.nativeXrayTun || !state.runtime.phase.isActive ||
         state.settings.autoSelectManualOverride) {
       return;
     }
@@ -1460,11 +1473,19 @@ class TrosController extends Notifier<TrosAppState> {
     if (_exitingForUpdate || !state.connectionAllowed) return;
     _stopAutoSelectLoop();
     final generation = _autoSelectGeneration;
-    final pool = _resolveAutoSelectPool(
+    var pool = _resolveAutoSelectPool(
       profile,
       settings,
       preferredSpreadIds: preferredSpreadIds,
     );
+    final initial = AutoSelectPoolResolver.nativeInitial(profile, settings, pool);
+    if (initial != null) {
+      profile = initial;
+      pool = null;
+      _appendLog('AUTO-SELECT', LogLevel.info, settings.language == AppLanguage.en
+          ? 'Native TUN selects once at startup using saved latency.'
+          : 'Native TUN выбирает узел один раз при запуске по сохранённым задержкам.');
+    }
     if (pool != null) {
       if (pool.autoSwitchedToMihomo) {
         _appendLog(
@@ -1480,13 +1501,16 @@ class TrosController extends Notifier<TrosAppState> {
 
     final chainTarget = pool != null
         ? (pool.candidates
-                .where((c) => c.id == pool.initialProfileId)
+                .where((c) => c.id == pool?.initialProfileId)
                 .firstOrNull ??
             profile)
         : profile;
-    // Native TUN deliberately rejects chains before any WARP registration.
+    // Resolve explicit hops locally. Never register WARP for an unsupported request.
     final chain = XrayTunPlan.explicitlyRequested(profile, settings)
-        ? const ChainContext()
+        ? ChainResolver.resolveForCoreSelection(
+            mainProfile: chainTarget, settings: settings,
+            allProfiles: state.profiles, warpAccount: state.warpAccount,
+          )
         : await _prepareChainForConnect(chainTarget, settings);
     // A user disconnect or newer selection wins over delayed chain preparation.
     if (!ref.mounted || generation != _autoSelectGeneration ||
@@ -1518,7 +1542,7 @@ class TrosController extends Notifier<TrosAppState> {
     required bool isInitialRound,
     bool logManualPing = false,
   }) async {
-    if (_autoSelectInFlight == generation ||
+    if (state.runtime.nativeXrayTun || _autoSelectInFlight == generation ||
         generation != _autoSelectGeneration ||
         !state.runtime.phase.isActive ||
         state.settings.autoSelectManualOverride) {
@@ -1723,6 +1747,7 @@ class TrosController extends Notifier<TrosAppState> {
 
   /// Selects an Auto Select goal (clears manual pin, matching Hiddify 6.0).
   Future<void> selectAutoSelectGoal(AutoSelectGoal goal) async {
+    if (state.runtime.phase == VpnPhase.recovering) await disconnect();
     _stopAutoSelectLoop();
     final generation = _autoSelectGeneration;
     final prev = state.settings;
@@ -1734,11 +1759,10 @@ class TrosController extends Notifier<TrosAppState> {
     await _storage.saveSettings(next);
     if (!ref.mounted || generation != _autoSelectGeneration) return;
 
-    _appendLog(
-      'AUTO-SELECT',
-      LogLevel.info,
-      'Цель автовыбора: ${goal.id} (проверка каждые ${next.effectiveAutoSelectIntervalMinutes} мин).',
-    );
+    if (!state.runtime.nativeXrayTun) {
+      _appendLog('AUTO-SELECT', LogLevel.info,
+          'Цель автовыбора: ${goal.id} (проверка каждые ${next.effectiveAutoSelectIntervalMinutes} мин).');
+    }
 
     if (!state.runtime.phase.isActive) return;
 
@@ -1809,6 +1833,10 @@ class TrosController extends Notifier<TrosAppState> {
     }
     final livePool = _orchestrator.activePool;
     final anchor = state.activeDisplayProfile ?? state.selectedProfile;
+    if (state.runtime.nativeXrayTun) {
+      if (anchor != null) await testSingleLatency(anchor.id);
+      return;
+    }
     final pool = livePool ??
         (anchor != null
             ? _resolveAutoSelectPool(anchor, state.settings)
@@ -1827,6 +1855,7 @@ class TrosController extends Notifier<TrosAppState> {
   }
 
   Future<void> toggleConnection() async {
+    if (state.runtime.phase == VpnPhase.recovering) return disconnect();
     if (_exitingForUpdate || state.runtime.phase.isBusy) return;
     if (state.runtime.phase.isActive) {
       _stopAutoSelectLoop();
@@ -1869,6 +1898,7 @@ class TrosController extends Notifier<TrosAppState> {
     bool autoSwitchIfConnected = true,
     bool pinManual = true,
   }) async {
+    if (state.runtime.phase == VpnPhase.recovering) await disconnect();
     var nextSettings = state.settings;
     if (pinManual) _stopAutoSelectLoop();
     final generation = _autoSelectGeneration;
@@ -1924,6 +1954,17 @@ class TrosController extends Notifier<TrosAppState> {
     bool reconnectIfActive = false,
   }) async {
     next = next.withRequiredProtection;
+    if (state.runtime.phase == VpnPhase.recovering &&
+        (reconnectIfActive || next.nativeTun != state.settings.nativeTun ||
+         next.killSwitch != state.settings.killSwitch ||
+         next.killSwitchFirewallBlock != state.settings.killSwitchFirewallBlock ||
+         next.killSwitchAllowLan != state.settings.killSwitchAllowLan ||
+         next.routingMode != state.settings.routingMode ||
+         next.globalCore != state.settings.globalCore ||
+         next.xrayTunMode != state.settings.xrayTunMode ||
+         next.connectionMode != state.settings.connectionMode)) {
+      await disconnect();
+    }
     if (next.strictPrivacy != state.settings.strictPrivacy &&
         (state.runtime.phase.isActive || state.runtime.phase.isBusy)) {
       _appendLog('ROUTING', LogLevel.warn, 'Перед сменой строгой приватности отключите туннель.');
@@ -2830,7 +2871,7 @@ class TrosController extends Notifier<TrosAppState> {
             : pattern.split(RegExp(r'[\r\n,;]+')))
         .map((e) {
           if (matchType == RuleMatchType.processName) {
-            return RoutingRule.processBasename(e);
+            return RoutingRule.processPattern(e);
           }
           if (matchType == RuleMatchType.domainSuffix) {
             return RoutingRule.normalizeSiteEntry(e);
@@ -3070,14 +3111,11 @@ class TrosController extends Notifier<TrosAppState> {
   }
 
   Future<int> addAppSplitEntries(List<String> rawExes) async {
-    final existing = state.settings.splitTunnelApps
-        .map(RoutingRule.processBasename)
-        .where((e) => e.isNotEmpty)
-        .toList();
-    final seen = existing.map((name) => name.toLowerCase()).toSet();
+    final existing = [...state.settings.splitTunnelApps];
+    final seen = existing.map((name) => RoutingRule.processPattern(name).toLowerCase()).toSet();
     var added = 0;
     for (final raw in rawExes) {
-      final norm = RoutingRule.processBasename(raw);
+      final norm = RoutingRule.processPattern(raw);
       if (norm.isNotEmpty && seen.add(norm.toLowerCase())) {
         existing.add(norm);
         added++;

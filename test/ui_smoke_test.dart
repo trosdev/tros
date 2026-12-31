@@ -599,7 +599,7 @@ void main() {
       await tester.tap(find.byIcon(Icons.arrow_back_rounded));
       await tester.pump(const Duration(milliseconds: 200));
 
-      // Verify all 5 Hiddify Device info items & User-Agent presets dialog
+      // Device settings stay above the new expandable hardware section.
       await tester.tap(find.text('Устройство'));
       await tester.pump(const Duration(milliseconds: 200));
       expect(find.text('Устройство'), findsOneWidget);
@@ -609,6 +609,7 @@ void main() {
         'Свой ID устройства для каждого провайдера',
         'ID устройства (HWID)',
         'Публичный ключ шифрования конфигов',
+        if (Platform.isWindows) 'Мой компьютер',
       ]) {
         final f = find.text(label);
         await tester.ensureVisible(f);
@@ -622,6 +623,8 @@ void main() {
       );
 
       // Open User-Agent dialog -> verify quick presets (Tros / HiddifyNext / ClashMeta)
+      await tester.ensureVisible(find.text('User agent подписки'));
+      await tester.pump();
       await tester.tap(find.text('User agent подписки'));
       await tester.pump(const Duration(milliseconds: 250));
       expect(find.text('Tros'), findsOneWidget);

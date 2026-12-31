@@ -68,7 +68,7 @@ class RopeMotion extends ChangeNotifier {
 
   static double _position(VpnPhase phase) => switch (phase) {
     VpnPhase.connected => 2,
-    VpnPhase.preparing || VpnPhase.connecting || VpnPhase.switching => 1,
+    VpnPhase.preparing || VpnPhase.connecting || VpnPhase.recovering || VpnPhase.switching => 1,
     VpnPhase.disconnecting || VpnPhase.disconnected || VpnPhase.error => 0,
   };
 

@@ -1,4 +1,5 @@
 import 'auto_select_config.dart';
+import 'native_tun_options.dart';
 import 'chain_config.dart';
 import 'dns_config.dart';
 import 'inbounds_config.dart';
@@ -271,6 +272,7 @@ class AppSettings {
     this.connectionMode = ConnectionMode.systemProxy,
     this.globalCore = VpnCoreType.auto,
     this.xrayTunMode = XrayTunMode.compatible,
+    this.nativeTun = const NativeTunOptions(),
     this.routingMode = RoutingMode.rule,
     this.bypassLan = true,
     this.bypassRu = true,
@@ -368,6 +370,7 @@ class AppSettings {
   final ConnectionMode connectionMode;
   final VpnCoreType globalCore;
   final XrayTunMode xrayTunMode;
+  final NativeTunOptions nativeTun;
   final RoutingMode routingMode;
   final bool bypassLan;
   final bool bypassRu;
@@ -627,6 +630,7 @@ class AppSettings {
     ConnectionMode? connectionMode,
     VpnCoreType? globalCore,
     XrayTunMode? xrayTunMode,
+    NativeTunOptions? nativeTun,
     RoutingMode? routingMode,
     bool? bypassLan,
     bool? bypassRu,
@@ -731,6 +735,7 @@ class AppSettings {
       connectionMode: connectionMode ?? this.connectionMode,
       globalCore: globalCore ?? this.globalCore,
       xrayTunMode: xrayTunMode ?? this.xrayTunMode,
+      nativeTun: nativeTun ?? this.nativeTun,
       routingMode: routingMode ?? this.routingMode,
       bypassLan: bypassLan ?? this.bypassLan,
       bypassRu: bypassRu ?? this.bypassRu,
@@ -821,6 +826,7 @@ class AppSettings {
         'connectionMode': connectionMode.id,
         'globalCore': globalCore.id,
         'xrayTunMode': xrayTunMode.name,
+        'nativeTun': nativeTun.toJson(),
         'routingMode': routingMode.id,
         'bypassLan': bypassLan,
         'bypassRu': bypassRu,
@@ -937,6 +943,7 @@ class AppSettings {
       warpLicenseKey: (json['warpLicenseKey'] as String?)?.trim() ?? '',
       connectionMode: ConnectionMode.fromId(json['connectionMode'] as String?),
       globalCore: VpnCoreType.fromId(json['globalCore'] as String?),
+      nativeTun: NativeTunOptions.fromJson(json['nativeTun']),
       xrayTunMode: XrayTunMode.fromJson(json['xrayTunMode']),
       routingMode: RoutingMode.fromId(json['routingMode'] as String?),
       bypassLan: json['bypassLan'] as bool? ?? true,

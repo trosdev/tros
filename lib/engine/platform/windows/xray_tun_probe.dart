@@ -106,6 +106,9 @@ class XrayTunProbe {
     String configured,
     Future<void> cancelled, {
     required bool native,
+    void Function(int ms)? onDns,
+    void Function(int ms)? onConnect,
+    void Function(int ms)? onTls,
   }) async {
     bool stopped = false;
     unawaited(
@@ -116,8 +119,11 @@ class XrayTunProbe {
     final uri = target(configured);
     final source = InternetAddress(native ? XrayTunPlan.address : '172.19.0.1');
     final resolver = native ? XrayTunPlan.dnsAddress : '172.19.0.2';
+    final stage = Stopwatch()..start();
     final ip = await _resolve(source, uri.host, resolver, cancelled);
     if (stopped) return;
+    onDns?.call(stage.elapsedMilliseconds);
+    stage.reset();
     final socket = await RawSocket.connect(
       InternetAddress(ip),
       uri.port,
@@ -126,11 +132,14 @@ class XrayTunProbe {
     );
     try {
       if (stopped) return;
+      onConnect?.call(stage.elapsedMilliseconds);
       unawaited(cancelled.then((_) => socket.close()));
+      stage.reset();
       final tls = await RawSecureSocket.secure(
         socket,
         host: uri.host,
       ).timeout(const Duration(seconds: 3));
+      if (!stopped) onTls?.call(stage.elapsedMilliseconds);
       unawaited(tls.close());
     } finally {
       unawaited(socket.close());

@@ -4,6 +4,12 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart'
+    show MaterialApp, Scaffold, TextField;
+import 'package:tros/app/l10n.dart';
+import 'package:tros/presentation/features/routing/route_preview_dialog.dart';
+import 'package:tros/presentation/features/settings/native_tun_dialog.dart';
+import 'package:tros/presentation/theme/tros_theme.dart';
 import 'package:path/path.dart' as p;
 import 'package:tros/app/providers.dart';
 import 'package:tros/app/windows_setup.dart';
@@ -12,6 +18,8 @@ import 'package:tros/data/services/dns_probe_service.dart';
 import 'package:tros/data/services/ruleset_service.dart';
 import 'package:tros/domain/models/app_settings.dart';
 import 'package:tros/domain/models/auto_select_config.dart';
+import 'package:tros/domain/models/chain_config.dart';
+import 'package:tros/domain/models/xray_route_preview.dart';
 import 'package:tros/domain/models/connection_state.dart';
 import 'package:tros/domain/models/core_selection_engine.dart';
 import 'package:tros/domain/models/routing_rule.dart';
@@ -27,6 +35,7 @@ import 'package:tros/engine/contracts/core_adapter.dart';
 import 'package:tros/engine/orchestrator/core_orchestrator.dart';
 import 'package:tros/engine/platform/windows/windows_core_runner.dart';
 import 'package:tros/engine/platform/windows/windows_service_client.dart';
+import 'package:tros/domain/models/native_tun_options.dart';
 import 'package:tros/engine/platform/windows/xray_tun_probe.dart';
 import 'package:tros/engine/telemetry/core_telemetry_client.dart';
 
@@ -293,7 +302,7 @@ void main() {
       expect(_plan(_native, installed: false).native, isTrue);
       for (final setting in [
         _native.copyWith(routingMode: RoutingMode.direct),
-        _native.copyWith(keepLocalProxyInTun: true),
+        _native.copyWith(keepLocalProxyInTun: true, mixedPort: 65535),
         _native.copyWith(lanSharingEnabled: true),
         _native.copyWith(
           routingMode: RoutingMode.rule,
@@ -554,8 +563,9 @@ void main() {
       int index(String field, String value) => entries.indexWhere(
         (r) => r[field] is List && (r[field] as List).contains(value),
       );
-      final app = index('process', 'Example');
-      expect(index('process', 'example'), app);
+      final app = index('process', 'C:/Games/Example.exe');
+      expect(index('process', 'example'), -1);
+      expect(index('process', 'Example'), -1);
       expect(index('process', 'Discord'), greaterThanOrEqualTo(0));
       expect(app, greaterThan(index('protocol', 'quic')));
       expect(entries[app]['outboundTag'], 'proxy');
@@ -581,6 +591,376 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'Native dialogs keep validation local and clear stale routing results',
+    (t) async {
+      await t.pumpWidget(
+        MaterialApp(
+          theme: TrosTheme.build(TrosThemePreference.paperWhite),
+          home: TrosL10nScope(
+            language: AppLanguage.ru,
+            reduceAnimations: true,
+            child: const Scaffold(body: NativeTunDialog(settings: _native)),
+          ),
+        ),
+      );
+      await t.enterText(find.byType(TextField).first, 'http://example.org');
+      await t.tap(find.text('Сохранить'));
+      await t.pumpAndSettle();
+      expect(find.textContaining('https://example.org или'), findsOneWidget);
+      expect(t.takeException(), isNull);
+      var calls = 0;
+      await t.pumpWidget(
+        MaterialApp(
+          theme: TrosTheme.build(TrosThemePreference.paperWhite),
+          home: TrosL10nScope(
+            language: AppLanguage.en,
+            reduceAnimations: true,
+            child: Scaffold(
+              body: RoutePreviewDialog(
+                buildPreview: () {
+                  calls++;
+                  return _config(_native);
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await t.enterText(find.byType(TextField).first, '203.0.113.1');
+      expect(calls, 0);
+      await t.tap(find.text('Check'));
+      await t.pumpAndSettle();
+      expect(calls, 1);
+      expect(find.textContaining('Through the server'), findsOneWidget);
+      await t.enterText(find.byType(TextField).first, '127.0.0.1');
+      await t.pump();
+      expect(find.textContaining('Through the server'), findsNothing);
+      expect(t.takeException(), isNull);
+    },
+  );
+
+  test('Native only inspects traffic required by effective rules and preserves Vision', () {
+    for (final (mode, quic, expected) in [
+      (DnsMode.remote, BlockQuicMode.never, null),
+      (DnsMode.fakeIp, BlockQuicMode.never, true),
+      (DnsMode.fakeIp, BlockQuicMode.always, false),
+      (DnsMode.remote, BlockQuicMode.always, false),
+    ]) {
+      final cfg = jsonDecode(
+        _config(
+          _native.copyWith(
+            dnsMode: mode,
+            blockQuicMode: quic,
+            muxEnabled: true,
+          ),
+        ),
+      );
+      final sniff = cfg['inbounds'].first['sniffing'];
+      if (expected == null) {
+        expect(sniff, isNull);
+      } else {
+        expect(sniff['metadataOnly'] == true, expected);
+        expect((sniff['destOverride'] as List).contains('quic'), !expected);
+        expect(sniff['routeOnly'], mode != DnsMode.fakeIp);
+      }
+      final out = cfg['outbounds'].first['settings'];
+      expect(out['multiplex'], isNull);
+      expect(
+        out['flow'],
+        quic == BlockQuicMode.always
+            ? 'xtls-rprx-vision'
+            : 'xtls-rprx-vision-udp443',
+      );
+    }
+  });
+
+  const advanced = NativeTunOptions(
+    backupDns: 'tcp://9.9.9.9',
+    timeoutMs: 1200,
+    parallelDns: true,
+    realDomains: ['voice.example'],
+    pins: {'node.example': '203.0.113.32'},
+  );
+  final proxySettings = byRules.copyWith(
+    nativeTun: advanced,
+    remoteDns: '1.1.1.1',
+    keepLocalProxyInTun: true,
+    requireLocalProxyAuth: true,
+    proxyPassword: 'local-fixture',
+    mixedPort: 19095,
+  );
+  final pinned = _profile.copyWith(address: 'node.example', sni: '');
+  final chain = ChainContext(
+    entryHop: _profile.copyWith(id: 'entry', address: '203.0.113.19'),
+    exitHop: _profile.copyWith(id: 'exit', address: '203.0.113.20'),
+  );
+  final chained = _native.copyWith(
+    chainEntryMode: ChainHopMode.profile,
+    chainEntryProfileId: 'entry',
+    chainExitMode: ChainHopMode.profile,
+    chainExitProfileId: 'exit',
+  );
+  String buildExtra(ServerProfile profile, {ChainContext? hops}) =>
+      const XrayConfigBuilder()
+          .build(
+            profile: profile,
+            settings: hops == null ? proxySettings : chained,
+            rules: const [],
+            chain: hops,
+            controlPort: 19091,
+          )
+          .configContent;
+
+  test('Native DNS failover, pins and loopback ports survive serialization without bootstrap', () {
+    final s = AppSettings.fromJson(
+      jsonDecode(jsonEncode(proxySettings.toJson())),
+    );
+    expect(s.nativeTun.toJson(), advanced.toJson());
+    final config = jsonDecode(buildExtra(pinned));
+    final upstreams = config['dns']['servers'] as List;
+    expect(config['dns']['enableParallelQuery'], true);
+    expect(upstreams.last, 'fakedns');
+    expect(upstreams.length, 3);
+    for (final item in upstreams.take(2)) {
+      expect(item['timeoutMs'], 1200);
+      expect(
+        item['domains'],
+        containsAll(['domain:voice.example', 'full:www.cloudflare.com']),
+      );
+      expect(item['skipFallback'], true);
+      expect(item['address'], isNot(contains('local')));
+    }
+    final out = config['outbounds'].first;
+    expect(out['settings']['address'], '203.0.113.32');
+    expect(
+      out['streamSettings']['realitySettings']['serverName'],
+      'node.example',
+    );
+    final inputs = config['inbounds'] as List;
+    expect(inputs.map((i) => i['tag']), [
+      'tun-in',
+      'socks-in',
+      'http-in',
+      'api-in',
+    ]);
+    expect(inputs[1]['port'], 19095);
+    expect(inputs[2]['port'], 19096);
+    expect(
+      inputs[1]['settings']['accounts'],
+      inputs[2]['settings']['accounts'],
+    );
+    expect(inputs.skip(1).every((i) => i['listen'] == '127.0.0.1'), true);
+    for (final bad in [
+      const NativeTunOptions(backupDns: 'udp://1.1.1.1:53'),
+      const NativeTunOptions(backupDns: 'local'),
+      const NativeTunOptions(backupDns: 'http://8.8.8.8'),
+      const NativeTunOptions(timeoutMs: 499),
+      const NativeTunOptions(timeoutMs: 5001),
+      const NativeTunOptions(parallelDns: true),
+      const NativeTunOptions(pins: {'node.example': '127.0.0.1'}),
+      const NativeTunOptions(backupProbe: 'https://me:password@example.org'),
+      const NativeTunOptions(realDomains: ['*.example.org']),
+    ]) {
+      expect(
+        _plan(s.copyWith(nativeTun: bad)).blocked,
+        true,
+        reason: bad.toJson().toString(),
+      );
+    }
+    expect(
+      _plan(s, profile: pinned.copyWith(transport: TransportType.grpc)).blocked,
+      true,
+    );
+    expect(
+      _plan(
+        s,
+        profile: pinned.copyWith(
+          transport: TransportType.xhttp,
+          flow: '',
+          extraParams: {
+            'xhttpExtra': {'downloadSettings': {}},
+          },
+        ),
+      ).blocked,
+      true,
+    );
+    expect(
+      () => buildPolicy(s.copyWith(mixedPort: 19090)),
+      throwsUnsupportedError,
+    );
+  });
+
+  test(
+    'Native chains keep all hops, reject loops, WARP and incomplete requests',
+    () {
+      final config = jsonDecode(buildExtra(_profile, hops: chain));
+      final out = {for (final e in config['outbounds']) e['tag']: e};
+      expect(
+        out['chain-exit']['streamSettings']['sockopt']['dialerProxy'],
+        'proxy',
+      );
+      expect(
+        out['proxy']['streamSettings']['sockopt']['dialerProxy'],
+        'chain-entry',
+      );
+      expect(config['routing']['rules'].last['outboundTag'], 'chain-exit');
+      for (final bad in [
+        const ChainContext(),
+        ChainContext(entryHop: chain.entryHop),
+        ChainContext(entryHop: chain.entryHop, exitHop: _profile),
+        ChainContext(
+          entryHop: chain.entryHop,
+          exitHop: chain.entryHop!.copyWith(id: 'exit'),
+        ),
+        ChainContext(
+          entryHop: chain.entryHop,
+          exitHop: chain.exitHop!.copyWith(id: 'stale'),
+        ),
+      ]) {
+        expect(XrayTunPlan.supportsChain(_profile, chained, bad), false);
+      }
+      expect(
+        XrayTunPlan.supportsChain(
+          _profile,
+          chained.copyWith(chainExitMode: ChainHopMode.warp),
+          chain,
+        ),
+        false,
+      );
+      expect(
+        XrayTunPlan.supportsChain(
+          _profile,
+          chained.copyWith(routingMode: RoutingMode.strict),
+          chain,
+        ),
+        false,
+      );
+    },
+  );
+
+  test('Native snapshot selects only compatible measured nodes and honours manual choices', () {
+    final settings = _native.copyWith(
+      autoSelectManualOverride: false,
+      autoSelectGoal: AutoSelectGoal.fastest,
+    );
+    final pool = AutoSelectPoolResolver.resolve(
+      anchorProfile: _profile,
+      allProfiles: [
+        _profile.copyWith(latencyMs: 45),
+        _profile.copyWith(
+          id: 'bad',
+          address: 'unresolved.example',
+          latencyMs: 1,
+        ),
+        _profile.copyWith(id: 'best', address: '203.0.113.87', latencyMs: 12),
+      ],
+      settings: settings,
+      installedCores: const {VpnCoreType.xray},
+    );
+    expect(
+      AutoSelectPoolResolver.nativeInitial(_profile, settings, pool)?.id,
+      'best',
+    );
+    expect(
+      AutoSelectPoolResolver.nativeInitial(_profile, _native, pool),
+      isNull,
+    );
+    expect(
+      AutoSelectPoolResolver.nativeInitial(
+        _profile,
+        settings.copyWith(routingMode: RoutingMode.strict),
+        pool,
+      ),
+      isNull,
+    );
+  });
+
+  test('Route preview honors order, paths, DNS, IPv4 and IPv6, never guesses unknown matches', () {
+    final config = buildPolicy(
+      byRules.copyWith(splitTunnelApps: [r'C:\Games\Example.exe', 'C:/Apps/']),
+    );
+    XrayRoutePreview? preview(
+      String target, {
+      String app = 'Other.exe',
+      String protocol = 'tcp',
+      int port = 443,
+      String ip = '',
+    }) => XrayRoutePreview.evaluate(
+      config,
+      destination: target,
+      application: app,
+      protocol: protocol,
+      port: port,
+      address: ip,
+    );
+    expect(
+      preview('192.0.2.1', app: r'C:\Games\Example.exe')!.outbound,
+      'proxy',
+    );
+    expect(
+      preview('192.0.2.1', app: 'D:/Games/Example.exe')!.outbound,
+      'direct',
+    );
+    expect(
+      preview('192.0.2.1', app: 'C:/Apps/Sub/Client.exe')!.outbound,
+      'proxy',
+    );
+    expect(
+      preview(
+        '192.0.2.1',
+        app: 'D:/Games/Example.exe',
+        protocol: 'quic',
+      )!.outbound,
+      'block',
+    );
+    expect(
+      preview('203.0.113.8', app: 'C:/Apps2/Other.exe')!.outbound,
+      'block',
+    );
+    expect(preview('example.net', app: 'D:/Other.exe')!.outbound, 'direct');
+    expect(preview('192.0.2.1', app: '')!.unknown, 'process');
+    expect(
+      preview('192.0.2.1', protocol: 'udp', port: 53)!.outbound,
+      'dns-out',
+    );
+    expect(preview('192.0.2.1', port: 65536), isNull);
+    expect(preview('https://example.net'), isNull);
+    final v6 = buildPolicy(
+      byRules.copyWith(
+        splitTunnelMode: SplitTunnelMode.disabled,
+        siteSplitMode: SplitTunnelMode.include,
+        siteSplitEntries: ['2001:db8:40::/42'],
+      ),
+    );
+    expect(
+      XrayRoutePreview.evaluate(
+        v6,
+        destination: '2001:db8:40::7',
+        protocol: 'tcp',
+        port: 80,
+      )!.outbound,
+      'proxy',
+    );
+    expect(
+      XrayRoutePreview.evaluate(
+        v6,
+        destination: 'example.org',
+        protocol: 'tcp',
+        port: 80,
+      )!.unknown,
+      'ip',
+    );
+    for (final invalid in [
+      'C:/Apps/../Other.exe',
+      'C:/Apps/*.exe',
+      'Apps/Other.exe',
+      'C:/',
+    ]) {
+      expect(RoutingRule.processPattern(invalid), isEmpty);
+    }
+  });
 
   test('strict privacy suspends even malformed built-in direct exceptions and survives restart', () {
     final strict = byRules.copyWith(
@@ -783,6 +1163,38 @@ void main() {
       final dir = await Directory.systemTemp.createTemp('tros-xray-validate-');
       addTearDown(() => dir.delete(recursive: true));
       final file = File(p.join(dir.path, 'candidate.json'));
+      for (final extra in [
+        buildExtra(pinned),
+        buildExtra(
+          pinned.copyWith(
+            flow: '',
+            transport: TransportType.grpc,
+            serviceName: 'test',
+          ),
+        ),
+        buildExtra(
+          pinned.copyWith(
+            flow: '',
+            transport: TransportType.xhttp,
+            path: '/test',
+          ),
+        ),
+        buildExtra(_profile, hops: chain),
+        _config(_native.copyWith(dnsMode: DnsMode.fakeIp)),
+      ]) {
+        await file.writeAsString(extra);
+        final result = await Process.run(binary!, [
+          'run',
+          '-test',
+          '-c',
+          file.path,
+        ], workingDirectory: dir.path).timeout(const Duration(seconds: 10));
+        expect(
+          result.exitCode,
+          0,
+          reason: '${result.stderr}\n${result.stdout}',
+        );
+      }
       for (final settings in [
         byRules,
         byRules.copyWith(routingMode: RoutingMode.strict),
@@ -986,6 +1398,8 @@ class _Service extends WindowsServiceClient {
   int guardedStops = 0;
   int pid = 42;
   String version = '1.6.1';
+  int epoch = 0;
+  String recoverableSession = '';
   int? control;
   String? preCore;
   String? tunName;
@@ -994,6 +1408,8 @@ class _Service extends WindowsServiceClient {
     reachable: true,
     elevated: true,
     version: version,
+    networkEpoch: epoch,
+    recoverableSession: recoverableSession,
     running: running,
     killSwitch: ks,
     killSwitchBackend: ks ? 'wfp' : '',
@@ -1076,22 +1492,28 @@ class _Harness extends CoreOrchestrator {
     _Runner runner,
     _Stats stats,
     Future<void> Function(String) probe,
-    List<VpnRuntimeState> changes,
-  ) : super(
-        onStateChanged: changes.add,
-        onLog: (_) {},
-        serviceClient: service,
-        runner: runner,
-        telemetry: stats,
-        tunProbe: (url, _) => probe(url),
-        strictProbeInterval: const Duration(milliseconds: 25),
-        isPortFree: runner.isPortFree,
-        enableSystemProxy: false,
-        customCoresDir: dir.path,
-        customRuntimeRootDir: dir.path,
-        customRuleSetsDir: dir.path,
-        winTunSettleDelay: Duration.zero,
-      );
+    List<VpnRuntimeState> changes, {
+    Duration interval = const Duration(milliseconds: 25),
+  }) : super(
+         onStateChanged: changes.add,
+         onLog: (_) {},
+         serviceClient: service,
+         runner: runner,
+         telemetry: stats,
+         tunProbe: (url, _) => probe(url),
+         strictProbeInterval: interval,
+         recoveryDelays: const [
+           Duration(milliseconds: 100),
+           Duration(milliseconds: 20),
+           Duration(milliseconds: 20),
+         ],
+         isPortFree: runner.isPortFree,
+         enableSystemProxy: false,
+         customCoresDir: dir.path,
+         customRuntimeRootDir: dir.path,
+         customRuleSetsDir: dir.path,
+         winTunSettleDelay: Duration.zero,
+       );
   final Directory dir;
   bool includeSing = false;
   @override
@@ -1119,6 +1541,7 @@ void _lifecycleTests() {
     late _Stats stats;
     late List<VpnRuntimeState> changes;
     late Future<void> Function() verify;
+    late List<String> probed;
     setUp(() async {
       temp = await Directory.systemTemp.createTemp('tros-tun-simulation-');
       for (final file in ['xray.exe', 'wintun.dll']) {
@@ -1129,7 +1552,11 @@ void _lifecycleTests() {
       stats = _Stats();
       changes = [];
       verify = () async {};
-      engine = _Harness(temp, service, runner, stats, (_) => verify(), changes);
+      probed = [];
+      engine = _Harness(temp, service, runner, stats, (target) {
+        probed.add(target);
+        return verify();
+      }, changes);
     });
     tearDown(() async {
       await engine.dispose();
@@ -1200,7 +1627,12 @@ void _lifecycleTests() {
         verify = () async {
           if (++probes > 1) throw const SocketException('DNS unavailable');
         };
-        await engine.run(_native.copyWith(routingMode: RoutingMode.strict));
+        await engine.run(
+          _native.copyWith(
+            routingMode: RoutingMode.strict,
+            nativeTun: const NativeTunOptions(recovery: false, backupProbe: ''),
+          ),
+        );
         expect(engine.state.phase, VpnPhase.connected);
         expect(service.strict, isTrue);
         expect(service.preCore, isNull);
@@ -1218,6 +1650,196 @@ void _lifecycleTests() {
         expect(engine.state.phase, VpnPhase.error);
       },
     );
+
+    Future<void> waitFor(bool Function() condition) async {
+      final clock = Stopwatch()..start();
+      while (!condition() && clock.elapsed < const Duration(seconds: 4)) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      expect(condition(), true, reason: changes.map((s) => s.phase).join(', '));
+    }
+
+    test('network events trigger a bound check without restarting a healthy tunnel', () async {
+      await engine.dispose();
+      runner = _Runner();
+      stats = _Stats();
+      service = _Service();
+      engine = _Harness(
+        temp,
+        service,
+        runner,
+        stats,
+        (target) async {
+          probed.add(target);
+        },
+        changes,
+        interval: const Duration(minutes: 10),
+      );
+      service.version = '1.7.0';
+      await engine.run();
+      final session = service.session;
+      service.epoch += 10;
+      await waitFor(() => probed.length == 2);
+      expect(service.session, session);
+      expect(service.starts, 1);
+      expect(service.stops, 0);
+      expect(engine.state.phase, VpnPhase.connected);
+    });
+
+    test('service-reported core exit rechecks ownership then recovers without a bridge', () async {
+      service.ks = true;
+      await engine.run(_native.copyWith(routingMode: RoutingMode.strict));
+      service.recoverableSession = service.session;
+      service.running = false;
+      await waitFor(
+        () => service.starts == 2 && engine.state.phase == VpnPhase.connected,
+      );
+      expect(service.strict && service.ks && service.protected, true);
+      expect(service.preCore, isNull);
+      expect(service.guardedStops, 1);
+    });
+
+    test(
+      'backup TLS is lazy and succeeds independently of the primary target',
+      () async {
+        var calls = 0;
+        verify = () async {
+          if (++calls == 1) throw const SocketException('primary unavailable');
+        };
+        await engine.run(
+          _native.copyWith(nativeTun: const NativeTunOptions(recovery: false)),
+        );
+        expect(engine.state.phase, VpnPhase.connected);
+        expect(calls, 2);
+        expect(probed, [
+          _native.connectionTestUrl,
+          const NativeTunOptions().backupProbe,
+        ]);
+        await engine.disconnect();
+        calls = 0;
+        verify = () async {
+          calls++;
+        };
+        await engine.run();
+        expect(calls, 1);
+      },
+    );
+
+    test(
+      'an idle or restarted service is not proof of our core crashing',
+      () async {
+        await engine.run();
+        service.recoverableSession = 'other';
+        service.running = false;
+        await waitFor(() => engine.state.phase == VpnPhase.error);
+        expect(service.starts, 1);
+        expect(changes.any((s) => s.phase == VpnPhase.recovering), isFalse);
+      },
+    );
+
+    test(
+      'briefly successful probes cannot cause endless recovery cycles',
+      () async {
+        final seen = <String>{};
+        verify = () async {
+          if (!seen.add(service.session)) {
+            throw const SocketException('flapping');
+          }
+        };
+        await engine.run(
+          _native.copyWith(nativeTun: const NativeTunOptions(backupProbe: '')),
+        );
+        await waitFor(() => engine.state.phase == VpnPhase.error);
+        expect(service.starts, 4);
+        expect(service.running, isFalse);
+        verify = () async {};
+        await engine.run();
+        expect(engine.state.phase, VpnPhase.connected);
+        expect(service.starts, 5);
+      },
+    );
+
+    test('recovery reuses the same server and TUN and checks fresh WFP before Connected', () async {
+      service.ks = true;
+      var count = 0;
+      verify = () async {
+        if ([2, 3, 4].contains(++count)) throw const SocketException('offline');
+      };
+      await engine.run(
+        _native.copyWith(
+          routingMode: RoutingMode.strict,
+          nativeTun: const NativeTunOptions(backupProbe: ''),
+        ),
+      );
+      final old = service.session;
+      await waitFor(
+        () => service.starts == 3 && engine.state.phase == VpnPhase.connected,
+      );
+      expect(service.preCore, isNull);
+      expect(service.guardedStops, 2);
+      expect(service.session, isNot(old));
+      expect(service.strict && service.ks && service.protected, true);
+      expect(engine.state.activeProfileId, _profile.id);
+      expect(changes.any((s) => s.phase == VpnPhase.recovering), true);
+      expect(changes.any((s) => s.phase == VpnPhase.error), false);
+    });
+
+    for (final scenario in [
+      'cancel',
+      'lost filters',
+      'foreign session',
+      'persistent failure',
+    ]) {
+      test(
+        'recovery stops on $scenario without killing another session',
+        () async {
+          service.ks = true;
+          await engine.run(
+            _native.copyWith(
+              routingMode: RoutingMode.strict,
+              nativeTun: const NativeTunOptions(backupProbe: ''),
+            ),
+          );
+          verify = () async => throw const SocketException('temporary outage');
+          await waitFor(
+            () => engine.state.phase == VpnPhase.recovering && !service.running,
+          );
+          if (scenario == 'cancel') {
+            await engine.disconnect();
+            await Future<void>.delayed(const Duration(milliseconds: 140));
+            expect(engine.state.phase, VpnPhase.disconnected);
+          } else {
+            if (scenario == 'lost filters') service.ks = false;
+            if (scenario == 'foreign session') {
+              service.session = 'another-run';
+              service.running = true;
+            }
+            await waitFor(() => engine.state.phase == VpnPhase.error);
+          }
+          expect(service.starts, scenario == 'persistent failure' ? 4 : 1);
+          expect(service.running, scenario == 'foreign session');
+          expect(service.guardedStops, service.starts);
+          expect(service.preCore, isNull);
+        },
+      );
+    }
+
+    test('native proxy ports are validated together and gated by service capability', () async {
+      final s = _native.copyWith(
+        keepLocalProxyInTun: true,
+        mixedPort: 19077,
+        requireLocalProxyAuth: true,
+      );
+      await engine.run(s);
+      expect(service.starts, 0);
+      service.version = '1.7.0';
+      await engine.run(s);
+      expect(engine.state.phase, VpnPhase.connected);
+      expect(runner.checkedPorts, containsAll([19077, 19078, service.control]));
+      expect(engine.activeProbeContext!.socksProxyPort, 19077);
+      expect(engine.activeProbeContext!.httpProxyPort, 19078);
+      expect(service.preCore, isNull);
+    });
 
     test('native protected server switch keeps WFP and invalid candidate keeps old session', () async {
       service.ks = true;

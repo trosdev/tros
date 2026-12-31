@@ -198,6 +198,7 @@ class TrosStrings {
       VpnPhase.disconnected => 'Disconnected',
       VpnPhase.preparing => 'Preparing…',
       VpnPhase.connecting => 'Connecting…',
+      VpnPhase.recovering => 'Reconnecting…',
       VpnPhase.connected => 'Connected',
       VpnPhase.switching => 'Switching…',
       VpnPhase.disconnecting => 'Disconnecting…',
@@ -373,8 +374,8 @@ class TrosStrings {
   String get secGeneral => isEn ? 'General' : 'Общие';
   String get secDeviceInfo => isEn ? 'Device info' : 'Устройство';
   String get secDeviceInfoSub => isEn
-      ? 'User agent, device ID and the config encryption key'
-      : 'User-Agent, ID устройства и ключ шифрования';
+      ? 'User agent, device ID, key and PC specifications'
+      : 'User-Agent, ID, ключ и характеристики ПК';
   String get secChain => isEn ? 'Chain' : 'Цепь';
   String get secChainSub => isEn
       ? 'Entry and exit nodes'
@@ -1484,7 +1485,7 @@ class TrosStrings {
   // Flutter supplies the pubspec version without the build number.
   static const String appVersion = String.fromEnvironment(
     'TROS_UPDATE_VERSION',
-    defaultValue: appBuildName ?? '0.3.0-beta',
+    defaultValue: appBuildName ?? '0.4.0-beta',
   );
   String get versionLabel =>
       appVersion.replaceFirst('-beta', isEn ? ' beta' : ' бета');

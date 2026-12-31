@@ -22,6 +22,24 @@ func testXrayAdapter() tunAdapter {
 		dns:       []netip.Addr{netip.MustParseAddr("172.29.254.2")}}
 }
 
+func TestNativeFakeRangeCollision(t *testing.T) {
+	for _, tc := range []struct {
+		adapter, pool string
+		collision     bool
+	}{
+		{"198.19.20.1/32", "198.18.0.0/15", true},
+		{"198.16.0.1/14", "198.18.0.0/15", true},
+		{"198.20.0.1/24", "198.18.0.0/15", false},
+		{"fd74:726f:7301::7/128", "fd74:726f:7301::/96", true},
+		{nativeXrayV6, "fd74:726f:7301::/96", false},
+	} {
+		adapter := tunAdapter{addresses: []netip.Prefix{netip.MustParsePrefix(tc.adapter)}}
+		if (checkFakePool([]tunAdapter{adapter}, tc.pool) != nil) != tc.collision {
+			t.Errorf("unexpected collision for %s", tc.adapter)
+		}
+	}
+}
+
 func TestNativeConfigAndReadLock(t *testing.T) {
 	const cfg = `{"inbounds":[{"protocol":"tun","tag":"tun-in","settings":{
 	"name":"tros-xray","mtu":1500,"gateway":["172.29.254.1/30"],"dns":["172.29.254.2"],
@@ -41,6 +59,38 @@ func TestNativeConfigAndReadLock(t *testing.T) {
 	}
 	if !validNativeInbounds([]byte(strings.Replace(cfg, "allexceptlan", "all", 1)), 19091) {
 		t.Fatal("strict WFP mode not accepted")
+	}
+
+	const pair = `{"protocol":"socks","tag":"socks-in","port":19880,"listen":"127.0.0.1",
+    "settings":{"auth":"password","ip":"127.0.0.1","accounts":[{"user":"u","pass":"fixture"}],"udp":true}},
+    {"protocol":"http","tag":"http-in","port":19881,"listen":"127.0.0.1",
+    "settings":{"accounts":[{"user":"u","pass":"fixture"}]}},`
+	withPair := strings.Replace(cfg, `{"protocol":"dokodemo-door"`, pair+`{"protocol":"dokodemo-door"`, 1)
+	if !validNativeInbounds([]byte(withPair), 19091) {
+		t.Fatal("valid proxy pair refused")
+	}
+	if _, _, _, err := nativeScope(strings.NewReader(withPair), true); err == nil {
+		t.Fatal("strict session admitted local proxies")
+	}
+	for from, to := range map[string]string{
+		"19880": "1023", "19881": "19880", "socks-in": "http-in", "http-in": "api-in",
+		`"listen":"127.0.0.1"`: `"listen":"0.0.0.0"`,
+		"password":             "noauth", "fixture": "different", "127.0.0.1": "::", `"udp":true`: `"udp":false`,
+	} {
+		if validNativeInbounds([]byte(strings.Replace(withPair, from, to, 1)), 19091) {
+			t.Errorf("accepted malformed proxy field %s", from)
+		}
+	}
+	if validNativeInbounds([]byte(strings.Replace(withPair, "19091", "19881", 1)), 19881) {
+		t.Fatal("occupied API port accepted")
+	}
+	const pools = `"fakedns":[{"ipPool":"198.18.0.0/15","poolSize":32768}],`
+	withDNS := strings.Replace(cfg, `"inbounds":`, pools+`"inbounds":`, 1)
+	if dual, fake, _, err := nativeScope(strings.NewReader(withDNS), false); err != nil || !fake || dual {
+		t.Fatalf("bad FakeDNS detection %v", err)
+	}
+	if _, _, _, err := nativeScope(strings.NewReader(strings.Replace(withDNS, "198.18.0.0", "10.0.0.0", 1)), false); err == nil {
+		t.Fatal("accepted foreign FakeDNS pool")
 	}
 	path := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {

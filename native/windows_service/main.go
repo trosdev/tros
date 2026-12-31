@@ -30,7 +30,7 @@ const (
 	ServiceName        = "TrosVpnService"
 	ServiceDisplayName = "tros Traffic Routing Service"
 	ServiceDescription = "Manages routing engines, network tunnels and Kill Switch filters for the tros network client on Windows."
-	ServiceVersion     = "1.6.2"
+	ServiceVersion     = "1.7.0"
 	DefaultPort        = 20899
 )
 
@@ -308,7 +308,7 @@ type windowsSvcHandler struct {
 }
 
 func (h *windowsSvcHandler) Execute(args []string, r <-chan svc.ChangeRequest, s chan<- svc.Status) (bool, uint32) {
-	const cmdsAccepted = svc.AcceptStop | svc.AcceptShutdown
+	const cmdsAccepted = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptPowerEvent
 	s <- svc.Status{State: svc.StartPending}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -364,6 +364,11 @@ func (h *windowsSvcHandler) Execute(args []string, r <-chan svc.ChangeRequest, s
 			return false, 0
 		case c := <-r:
 			switch c.Cmd {
+			case svc.PowerEvent:
+				// PBT_APMRESUMEAUTOMATIC and PBT_APMRESUMESUSPEND.
+				if c.EventType == 18 || c.EventType == 7 {
+					networkEpoch.Add(1)
+				}
 			case svc.Interrogate:
 				s <- c.CurrentStatus
 			case svc.Stop, svc.Shutdown:
@@ -467,6 +472,15 @@ func installService(targetPath string) error {
 	}
 	defer s.Close()
 
+	// Recover from a crash only. Dynamic WFP filters expire when the
+	// service dies; the GUI must re-verify before starting any session.
+	if err := s.SetRecoveryActions([]mgr.RecoveryAction{
+		{Type: mgr.ServiceRestart, Delay: 2 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 10 * time.Second},
+		{Type: mgr.NoAction},
+	}, 3600); err != nil {
+		fmt.Printf("Service recovery unavailable: %v\n", err)
+	}
 	if err := s.Start(); err != nil {
 		return fmt.Errorf("Start service: %w", err)
 	}

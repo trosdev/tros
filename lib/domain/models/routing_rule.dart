@@ -407,6 +407,31 @@ class RoutingRule {
     return v.trim();
   }
 
+  /// Absolute paths are a separate Native TUN match type. Do not truncate
+  /// a folder or a full path to its basename on save, export or reconnect.
+  static bool isProcessPath(String value) =>
+      value.contains('/') || value.contains('\\') || value.contains(':');
+
+  static String processPattern(String raw) {
+    var v = raw.trim();
+    if (v.length >= 2 && v.startsWith('"') && v.endsWith('"')) {
+      v = v.substring(1, v.length - 1);
+    }
+    if (!isProcessPath(v)) return processBasename(v);
+    v = v.replaceAll('\\', '/');
+    if (!RegExp(r'^[a-zA-Z]:/').hasMatch(v) ||
+        !(v.endsWith('/') || v.toLowerCase().endsWith('.exe'))) {
+      return '';
+    }
+    final parts = v.substring(3).split('/');
+    if (parts.last.isEmpty) parts.removeLast();
+    if (parts.isEmpty || parts.any((part) => part.isEmpty ||
+        RegExp(r'[<>:"|?*\x00-\x1f]|[. ]$').hasMatch(part))) {
+      return '';
+    }
+    return v[0].toUpperCase() + v.substring(1);
+  }
+
   RoutingRule copyWith({
     String? id,
     RuleMatchType? matchType,

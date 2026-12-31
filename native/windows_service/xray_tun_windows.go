@@ -105,10 +105,57 @@ func validNativeInbounds(data []byte, port int) bool {
 			Settings              json.RawMessage
 		}
 	}
-	if json.Unmarshal(data, &config) != nil || len(config.Inbounds) != 2 || port <= 0 {
+	if json.Unmarshal(data, &config) != nil || port <= 0 || port > 65535 ||
+		(len(config.Inbounds) != 2 && len(config.Inbounds) != 4) {
 		return false
 	}
-	tun, api := config.Inbounds[0], config.Inbounds[1]
+	// Only accept the exact local SOCKS/HTTP pair produced by the client.
+	// In strict mode nativeScope rejects even this additional pair.
+	if len(config.Inbounds) == 4 {
+		socks, http := config.Inbounds[1], config.Inbounds[2]
+		if socks.Listen != "127.0.0.1" || http.Listen != "127.0.0.1" ||
+			socks.Tag != "socks-in" || socks.Protocol != "socks" ||
+			http.Tag != "http-in" || http.Protocol != "http" ||
+			socks.Port < 1024 || socks.Port >= 65535 || http.Port != socks.Port+1 ||
+			socks.Port == port || http.Port == port {
+			return false
+		}
+		var params struct {
+			IP, Auth string
+			UDP      bool
+			Accounts []struct{ User, Pass string }
+		}
+		var httpParams struct{ Accounts []struct{ User, Pass string } }
+		for _, item := range []struct {
+			raw json.RawMessage
+			dst any
+		}{
+			{socks.Settings, &params}, {http.Settings, &httpParams},
+		} {
+			d := json.NewDecoder(strings.NewReader(string(item.raw)))
+			d.DisallowUnknownFields()
+			if d.Decode(item.dst) != nil {
+				return false
+			}
+		}
+		if params.IP != "127.0.0.1" || !params.UDP ||
+			!slices.Equal(params.Accounts, httpParams.Accounts) {
+			return false
+		}
+		switch params.Auth {
+		case "noauth":
+			if len(params.Accounts) != 0 {
+				return false
+			}
+		case "password":
+			if len(params.Accounts) != 1 || params.Accounts[0].User == "" || params.Accounts[0].Pass == "" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	tun, api := config.Inbounds[0], config.Inbounds[len(config.Inbounds)-1]
 	if tun.Tag != "tun-in" || tun.Protocol != "tun" || tun.Port != 0 || tun.Listen != "" ||
 		api.Tag != "api-in" || api.Protocol != "dokodemo-door" || api.Listen != "127.0.0.1" || api.Port != port {
 		return false
@@ -268,10 +315,27 @@ func checkXrayVacant(adapters []tunAdapter, check func(uint32) error) error {
 	return nil
 }
 
-func checkDualVacant() error {
+func checkFakePool(adapters []tunAdapter, pool string) error {
+	subnet := netip.MustParsePrefix(pool)
+	for _, a := range adapters {
+		for _, addr := range a.addresses {
+			if addr.Overlaps(subnet) {
+				return errors.New("Xray Native TUN: FakeDNS range already in use, choose remote DNS")
+			}
+		}
+	}
+	return nil
+}
+
+func checkDualVacant(fake bool) error {
 	v6, err := readFamily(windows.AF_INET6)
 	if err != nil {
 		return err
+	}
+	if fake {
+		if err := checkFakePool(v6, "fd74:726f:7301::/96"); err != nil {
+			return err
+		}
 	}
 	for _, a := range v6 {
 		for _, p := range a.addresses {
@@ -363,8 +427,9 @@ func checkV6Routes(adapters []tunAdapter, best func(netip.Addr) (uint32, error))
 
 // Only read the file locked by lockNativeXrayConfig. WFP never trusts a
 // separate client-supplied list of applications, adapters or destinations.
-func nativeScope(reader io.Reader, strict bool) (dual bool, server *ksEndpoint, err error) {
+func nativeScope(reader io.Reader, strict bool) (dual, fake bool, server *ksEndpoint, err error) {
 	var cfg struct {
+		FakeDNS  []struct{ IPPool string }
 		Inbounds []struct {
 			Settings struct{ Gateway, AutoSystemWfpBlockLeak []string }
 		}
@@ -376,34 +441,45 @@ func nativeScope(reader io.Reader, strict bool) (dual bool, server *ksEndpoint, 
 			}
 		}
 	}
-	if json.NewDecoder(reader).Decode(&cfg) != nil || len(cfg.Inbounds) != 2 {
-		return false, nil, errors.New("invalid native config")
+	if json.NewDecoder(reader).Decode(&cfg) != nil ||
+		(len(cfg.Inbounds) != 2 && (strict || len(cfg.Inbounds) != 4)) {
+		return false, false, nil, errors.New("invalid native config")
 	}
 	dual = len(cfg.Inbounds[0].Settings.Gateway) == 2
+	fake = len(cfg.FakeDNS) > 0
+	if fake && (cfg.FakeDNS[0].IPPool != "198.18.0.0/15" ||
+		!dual && len(cfg.FakeDNS) != 1 ||
+		dual && (len(cfg.FakeDNS) != 2 || cfg.FakeDNS[1].IPPool != "fd74:726f:7301::/96")) {
+		return false, false, nil, errors.New("invalid native FakeDNS pool")
+	}
 	if !strict {
-		return dual, nil, nil
+		return dual, fake, nil, nil
 	}
 	bad := errors.New("strict privacy: unverified Xray transport")
 	if !slices.Contains(cfg.Inbounds[0].Settings.AutoSystemWfpBlockLeak, "all") {
-		return false, nil, bad
+		return false, false, nil, bad
 	}
 	for _, out := range cfg.Outbounds {
 		switch out.Protocol {
 		case "dns", "blackhole":
 		case "vless":
 			ip, err := netip.ParseAddr(out.Settings.Address)
-			if server != nil || out.Tag != "proxy" || err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() || out.Settings.Port == 0 {
-				return false, nil, bad
+			if server != nil || out.Tag != "proxy" || err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() ||
+				netip.MustParsePrefix("100.64.0.0/10").Contains(ip) ||
+				netip.MustParsePrefix("198.18.0.0/15").Contains(ip) ||
+				netip.MustParsePrefix("192.0.0.0/24").Contains(ip) ||
+				ip.As4()[0] == 0 || ip.As4()[0] >= 224 || out.Settings.Port == 0 {
+				return false, false, nil, bad
 			}
 			server = &ksEndpoint{IP: net.IP(ip.AsSlice()), Port: out.Settings.Port}
 		default:
-			return false, nil, bad
+			return false, false, nil, bad
 		}
 	}
 	if server == nil {
-		return false, nil, bad
+		return false, false, nil, bad
 	}
-	return dual, server, nil
+	return dual, fake, server, nil
 }
 
 func waitForXrayRoutes(proc *managedProc, verify func() error, timeout time.Duration) error {

@@ -12,6 +12,7 @@ import '../../../domain/models/routing_rule.dart';
 import '../../../engine/platform/windows/windows_file_dialog.dart';
 import '../../theme/tros_theme.dart';
 import '../../widgets/mono_components.dart';
+import 'route_preview_dialog.dart';
 
 enum RoutingMenuAction {
   importClipboard,
@@ -380,6 +381,13 @@ class _RoutingScreenState extends ConsumerState<RoutingScreen> {
                               .where((e) => e.isNotEmpty)
                               .toList();
                           if (rawList.isEmpty) return;
+                          if (matchType == RuleMatchType.processName &&
+                              rawList.any((v) => RoutingRule.processPattern(v).isEmpty)) {
+                            _flash(str.isEn
+                                ? 'Use an .exe name, full path or a folder ending in /.'
+                                : 'Укажите имя .exe, полный путь или папку с / в конце.');
+                            return;
+                          }
 
                           final ctrl = ref.read(trosProvider.notifier);
                           if (existing == null) {
@@ -393,7 +401,7 @@ class _RoutingScreenState extends ConsumerState<RoutingScreen> {
                             final normList = rawList
                                 .map((e) {
                                   if (matchType == RuleMatchType.processName) {
-                                    return RoutingRule.processBasename(e);
+                                    return RoutingRule.processPattern(e);
                                   }
                                   if (matchType == RuleMatchType.domainSuffix) {
                                     return RoutingRule.normalizeSiteEntry(e);
@@ -488,6 +496,21 @@ class _RoutingScreenState extends ConsumerState<RoutingScreen> {
             onChanged: _changeMode,
           ),
           Divider(color: p.border, height: 1),
+          if (selectedProfile != null &&
+              ref.watch(trosProvider.select((s) => s.selectedXrayPlan?.native == true)))
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: MonoButton(
+                label: str.isEn ? 'Route preview' : 'Проверка маршрута',
+                compact: true,
+                onPressed: () => showDialog<void>(
+                  context: context,
+                  builder: (_) => RoutePreviewDialog(
+                    buildPreview: () => ctrl.previewConfigFor(selectedProfile).configContent,
+                  ),
+                ),
+              ),
+            ),
           if (settings.routingMode == RoutingMode.global && !settings.killSwitch)
             Padding(padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
               child: Text(str.isEn

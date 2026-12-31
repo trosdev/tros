@@ -99,8 +99,8 @@ class _NetworkDiagnosticsViewState
               children: [
                 Text(
                   en
-                      ? 'Only use your own UDP echo server. During the test tros sends 24 random bytes every two seconds and waits 1.5 s for the same reply. Leave empty to turn off.'
-                      : 'Укажите свой сервер UDP Echo. Во время замера tros отправляет 24 случайных байта раз в две секунды и ждёт такой же ответ 1,5 с. Оставьте поле пустым, чтобы отключить.',
+                      ? 'Use your own UDP Echo server. Every two seconds tros sends 24 random bytes from a new socket and a reused one. Each reply has 1.5 s. Leave empty to turn off.'
+                      : 'Укажите свой сервер UDP Echo. Каждые две секунды tros отправляет по 24 случайных байта с нового и повторно используемого порта. На ответ даётся 1,5 с. Оставьте поле пустым, чтобы отключить.',
                 ),
                 const SizedBox(height: 16),
                 TextFormField(
@@ -176,8 +176,8 @@ class _NetworkDiagnosticsViewState
             runtime.phase.isActive &&
             runtime.activeMode == ConnectionMode.tun
         ? (en
-              ? 'No process metrics available. Check the engine and Windows service 1.6.2.'
-              : 'Недоступны данные процесса. Проверьте ядро и версию службы Windows (от 1.6.2).')
+              ? 'No process metrics. Check the engine and update the Windows service to 1.7.0.'
+              : 'Недоступны данные процесса. Проверьте ядро и обновите службу Windows до 1.7.0.')
         : !ready
         ? (en
               ? 'Connect in TUN mode to start a test.'
@@ -327,8 +327,8 @@ class _NetworkDiagnosticsViewState
             prompt,
             if (ready && !runtime.engineSession!.hostMetrics)
               en
-                  ? 'Update the Windows service to 1.6.2 for PC metrics.'
-                  : 'Для показателей ПК обновите службу Windows до 1.6.2.',
+                  ? 'Update the Windows service to 1.7.0 for all metrics.'
+                  : 'Для всех показателей обновите службу Windows до 1.7.0.',
             if (ready && runtime.engineSession!.allowGateway)
               en
                   ? 'Local gateway ping enabled.'
@@ -356,8 +356,8 @@ class _NetworkDiagnosticsViewState
           const SizedBox(height: 10),
           Text(
             en
-                ? 'The test compares slow DNS/TLS responses with gateway ping, the server’s TCP latency and CPU usage. Some counters require Windows service 1.6.2. A dash means no measurement.'
-                : 'Сопоставим задержки DNS и TLS с пингом роутера, временем ответа сервера и нагрузкой на процессор. Для системных показателей нужна служба 1.6.2. Прочерк означает, что замера нет.',
+                ? 'Compare DNS, TCP and TLS timing with router latency, Wi-Fi signal and CPU load. Windows service 1.7.0 adds per-socket timing and Wi-Fi where supported. A dash means no measurement.'
+                : 'Сравним время DNS, TCP и TLS с откликом роутера, качеством Wi-Fi и загрузкой ПК. Служба 1.7.0 добавляет замеры отдельных соединений и Wi-Fi, если их поддерживает Windows. Прочерк означает, что замера нет.',
             style: TextStyle(fontSize: 14, color: p.fgMuted, height: 1.5),
           ),
           const SizedBox(height: 18),
@@ -407,6 +407,14 @@ String _finding(NetworkReport report, bool en) {
       break;
   }
   return switch (report.finding) {
+    NetworkFinding.wifi =>
+      en
+          ? 'Delays coincided with both a drop in Wi-Fi quality and slower router replies.'
+          : 'Во время нескольких задержек одновременно ухудшались сигнал Wi-Fi и отклик роутера.',
+    NetworkFinding.udp =>
+      en
+          ? 'UDP replies were late or missing. The echo server can also affect the result.'
+          : 'Есть пропуски или задержки UDP. На результат влияет и сам эхо-сервер.',
     NetworkFinding.insufficient =>
       en
           ? 'Insufficient data to locate a delay.'
@@ -602,6 +610,7 @@ class _Result extends StatelessWidget {
             color: p.fg,
           ),
         ),
+        _TimingDetails(report: r, en: en),
         const SizedBox(height: 8),
         Text(
           en
@@ -610,6 +619,118 @@ class _Result extends StatelessWidget {
           style: TextStyle(fontSize: 12, color: p.fgMuted, height: 1.45),
         ),
         const SizedBox(height: 16),
+      ],
+    );
+  }
+}
+
+class _TimingDetails extends StatelessWidget {
+  const _TimingDetails({required this.report, required this.en});
+  final NetworkReport report;
+  final bool en;
+  @override
+  Widget build(BuildContext context) {
+    final r = report;
+    final wifi = r.running
+        ? r.points.lastOrNull?.wifi
+        : r.points.reversed
+              .map((p) => p.wifi)
+              .whereType<WifiSample>()
+              .firstOrNull;
+    final ms = en ? 'ms' : 'мс';
+    final worst = r.worstSocket;
+    String latency(int? n) => n?.toString() ?? '—';
+    String lost(int total, Latencies replies) =>
+        total == 0 ? '—' : '${total - replies.sorted.length}/$total';
+    final groups = <String, Latencies>{
+      if (r.setup.managed) ...{'DNS': r.dns, 'TCP': r.connect, 'TLS': r.tls},
+      if (r.gateway.sorted.isNotEmpty) en ? 'Gateway' : 'Роутер': r.gateway,
+      if (r.server.sorted.isNotEmpty) en ? 'Server' : 'Сервер': r.server,
+      if (r.sockets.sorted.isNotEmpty)
+        en ? 'TCP sockets' : 'TCP-соединения': r.sockets,
+      if (r.setup.echoKey != null) ...{
+        en ? 'New UDP' : 'Новый UDP': r.echoNew,
+        en ? 'Reused UDP' : 'Повторный UDP': r.echoReused,
+      },
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const SizedBox(height: 12),
+        if (wifi != null) ...[
+          _line(
+            context,
+            wifi.standard,
+            [
+              '${wifi.quality}%',
+              if (wifi.rssi != null) '${wifi.rssi} dBm',
+              if (wifi.band != null) '${wifi.band} GHz',
+              if (wifi.width != null) '${wifi.width} MHz',
+            ].join(' · '),
+          ),
+          if (wifi.rx != null || wifi.tx != null)
+            _line(
+              context,
+              en ? 'Link ↓ / ↑' : 'Линия ↓ / ↑',
+              '${latency(wifi.rx == null ? null : (wifi.rx! / 1000).round())} / ${latency(wifi.tx == null ? null : (wifi.tx! / 1000).round())} ${en ? 'Mbps' : 'Мбит/с'}',
+            ),
+        ],
+        if (r.peakSystemCpu != null || r.peakCpu != null)
+          _line(
+            context,
+            en ? 'Peak CPU · PC / engines' : 'Пик CPU · ПК / ядра',
+            '${_unit(r.peakSystemCpu, '%', 1)} / ${_unit(r.peakCpu, '%', 1)}',
+          ),
+        if (r.peakRam != null)
+          _line(
+            context,
+            en ? 'Peak engine RAM' : 'Пик памяти ядер',
+            _unit(r.peakRam, 'MiB', 1),
+          ),
+        if (worst != null)
+          _line(
+            context,
+            en ? 'Highest TCP RTT' : 'Максимум TCP RTT',
+            '${_unit(NetworkReport.socketPeak(worst), ms)} · ${_duration(worst.second)}',
+          ),
+        if (groups.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          _line(
+            context,
+            en ? 'Latency, ms' : 'Задержка, мс',
+            'p50 / p95 / p99 / max',
+          ),
+          for (final entry in groups.entries)
+            _line(
+              context,
+              entry.key,
+              [
+                entry.value.median,
+                entry.value.p95,
+                entry.value.p99,
+                entry.value.peak,
+              ].map(latency).join(' / '),
+            ),
+        ],
+        if (r.setup.echoKey != null) ...[
+          _line(
+            context,
+            en ? 'Jitter · new / reused' : 'Джиттер · новый / повторный',
+            '${_unit(r.newJitter, ms, 1)} / ${_unit(r.reusedJitter, ms, 1)}',
+          ),
+          _line(
+            context,
+            en ? 'Missed · new / reused' : 'Пропуски · новый / повторный',
+            '${lost(r.newCount, r.echoNew)} · ${lost(r.reusedCount, r.echoReused)}',
+          ),
+          _line(
+            context,
+            en
+                ? 'Longest loss streak · new / reused'
+                : 'Пропуски подряд · новый / повторный',
+            '${r.newCount == 0 ? '—' : r.streak(false)} / ${r.reusedCount == 0 ? '—' : r.streak(true)}',
+          ),
+        ],
       ],
     );
   }

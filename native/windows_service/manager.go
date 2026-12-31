@@ -46,6 +46,7 @@ type StartCoreRequest struct {
 	StrictPrivacy     bool   `json:"strictPrivacy,omitempty"`
 	RequireKillSwitch bool   `json:"requireKillSwitch,omitempty"`
 	dualStack         bool
+	fakeDNS           bool
 
 	// AmneziaWG native tunnel service mode
 	AwgTunnelName string `json:"awgTunnelName,omitempty"`
@@ -138,6 +139,8 @@ type ManagerStatus struct {
 	ProtectionVerified bool   `json:"protectionVerified"`
 	NativeXrayTun      bool   `json:"nativeXrayTun,omitempty"`
 	NativeSession      string `json:"nativeSession,omitempty"`
+	NetworkEpoch       uint32 `json:"networkEpoch,omitempty"`
+	RecoverableSession string `json:"recoverableSession,omitempty"`
 	RunToken           string `json:"runToken,omitempty"`
 	Running            bool   `json:"running"`
 	CoreType           string `json:"coreType,omitempty"`
@@ -165,6 +168,7 @@ type CoreManager struct {
 	activeCore         string
 	activeTunName      string
 	nativeSession      string
+	recoverableSession string
 	runToken           string
 	bootstrapDNS       []string
 	scope              KillSwitchConfig
@@ -307,7 +311,7 @@ func (m *CoreManager) Start(req StartCoreRequest) (ManagerStatus, error) {
 		if _, err = config.Seek(0, 0); err != nil {
 			return ManagerStatus{}, err
 		}
-		req.dualStack, strictServer, err = nativeScope(config, req.StrictPrivacy)
+		req.dualStack, req.fakeDNS, strictServer, err = nativeScope(config, req.StrictPrivacy)
 		if err != nil {
 			return ManagerStatus{}, err
 		}
@@ -553,13 +557,18 @@ func (m *CoreManager) Start(req StartCoreRequest) (ManagerStatus, error) {
 			if err := checkXrayVacant(adapters, checkXrayUplink); err != nil {
 				return ManagerStatus{}, err
 			}
+			if req.fakeDNS {
+				if err := checkFakePool(adapters, "198.18.0.0/15"); err != nil {
+					return ManagerStatus{}, err
+				}
+			}
 			m.flushNativeDNS = flushWindowsDns
 			if !m.flushNativeDNS() {
 				m.flushNativeDNS = nil
 				return ManagerStatus{}, errors.New("Xray Native TUN: failed to clear Windows DNS cache")
 			}
 			if req.dualStack {
-				if err := checkDualVacant(); err != nil {
+				if err := checkDualVacant(req.fakeDNS); err != nil {
 					return ManagerStatus{}, err
 				}
 			}
@@ -845,6 +854,9 @@ func (m *CoreManager) spawnCoreProcess(
 				crashMsg = fmt.Sprintf("Процесс %s (PID=%d) завершился неожиданно.", p.tag, p.pid)
 			}
 			m.lastError = crashMsg
+			// Only the owner of the last unexpected exit may recover. Never
+			// infer a crash just because the service looks idle after a restart.
+			m.recoverableSession = m.nativeSession
 			hadTun := m.activeTunName != ""
 			// Tear down entire JobObject (kills sibling chained pre-core too) and clear state!
 			if m.job != nil {
@@ -1015,6 +1027,7 @@ func (m *CoreManager) stopLocked() bool {
 }
 
 func (m *CoreManager) stopProcessesLocked() bool {
+	m.recoverableSession = ""
 	// Advance runID BEFORE terminating processes so pipeStream & watcher goroutines
 	// know this stop is intentional and never write stale lines into the next session.
 	m.runID++
@@ -1448,6 +1461,8 @@ func (m *CoreManager) statusLocked() ManagerStatus {
 		ProtectionVerified: ksEnabled && m.protectionVerified,
 		NativeXrayTun:      m.activeCore == "xray" && m.activeTunName == nativeXrayName && len(m.procs) == 1 && len(pids) == 1,
 		NativeSession:      m.nativeSession,
+		NetworkEpoch:       networkEpoch.Load(),
+		RecoverableSession: m.recoverableSession,
 		RunToken:           m.runToken,
 		Running:            len(pids) > 0 || m.awgTunnel != "",
 		CoreType:           m.activeCore,

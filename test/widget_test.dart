@@ -2396,6 +2396,7 @@ PersistentKeepalive = 25
       // Case 2: TUN + keepLocalProxyInTun + auth + Secure LAN sharing + direct port
       const fullInbounds = AppSettings(
         connectionMode: ConnectionMode.tun,
+        xrayTunMode: XrayTunMode.compatible,
         keepLocalProxyInTun: true,
         requireLocalProxyAuth: true,
         lanSharingEnabled: true,
@@ -2488,7 +2489,7 @@ PersistentKeepalive = 25
         isTrue,
       );
 
-      // Xray TUN mode: Xray listens only on internal loopback bridge, while pre-core owns inbounds
+      // Compatible Xray TUN uses the internal bridge for application traffic.
       final xrTun = jsonDecode(
         const XrayConfigBuilder()
             .build(
@@ -3265,9 +3266,10 @@ rules:
       expect(resolved.fallbackCore, isNull);
     });
 
-    test('XrayConfigBuilder in TUN mode delegates routing to sing-box pre-core (no Include Split leak!)', () {
+    test('Compatible Xray TUN delegates split routing to sing-box without a second direct exit', () {
       const s = AppSettings(
         connectionMode: ConnectionMode.tun,
+        xrayTunMode: XrayTunMode.compatible,
         routingMode: RoutingMode.rule,
         splitTunnelMode: SplitTunnelMode.include,
         splitTunnelApps: ['discord.exe'],
@@ -4239,6 +4241,7 @@ rules:
       //    so QUIC/UDP:443 is not rejected on client, and omits redundant sniffing on internal socks-in.
       const tunSettings = AppSettings(
         connectionMode: ConnectionMode.tun,
+        xrayTunMode: XrayTunMode.compatible,
         blockQuicMode: BlockQuicMode.bySubscription,
       );
       final tunBuilt = const XrayConfigBuilder().build(
@@ -7242,8 +7245,15 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC
 
   group('Package 5 — Native WFP Kill Switch (P0.3) Dart client integration', () {
     test('TrosServiceStatus parses v1.5.0 WFP Kill Switch metadata and version gate', () {
-      expect(WindowsServiceClient.expectedServiceVersion, '1.6.2');
-      expect(CoreOrchestrator.expectedServiceVersion, '1.6.2');
+      expect(WindowsServiceClient.expectedServiceVersion, '1.7.0');
+      expect(CoreOrchestrator.expectedServiceVersion, '1.7.0');
+      final modern = TrosServiceStatus.fromJson(const {
+        'elevated': true, 'version': '1.7.0', 'networkEpoch': 74,
+        'recoverableSession': 'known-session',
+      });
+      expect(modern.supportsNativePorts, isTrue);
+      expect(modern.recoverableSession, 'known-session');
+      expect(modern.networkEpoch, 74);
       const native = TrosServiceStatus(reachable: true, elevated: true, version: '1.6.1');
       expect(native.supportsNativeXrayTun, isTrue);
       expect(native.supportsNetworkMetrics, isFalse);

@@ -11,6 +11,8 @@ class TrosServiceStatus {
     this.reachable = false,
     this.running = false,
     this.nativeXrayTun = false,
+    this.networkEpoch = 0,
+    this.recoverableSession = '',
     this.nativeSession = '',
     this.runToken = '',
     this.elevated = false,
@@ -29,6 +31,9 @@ class TrosServiceStatus {
   final bool reachable;
   final bool running;
   final bool nativeXrayTun;
+  final int networkEpoch;
+  final String recoverableSession;
+  bool get supportsNativePorts => supportsNativeXrayTun && isServiceVersionAtLeast(version, 1, 7, 0);
   final String nativeSession;
   final String runToken;
   final bool elevated;
@@ -81,6 +86,8 @@ class TrosServiceStatus {
       reachable: true,
       running: json['running'] as bool? ?? false,
       nativeXrayTun: json['nativeXrayTun'] == true,
+      networkEpoch: (json['networkEpoch'] as num?)?.toInt() ?? 0,
+      recoverableSession: json['recoverableSession']?.toString() ?? '',
       nativeSession: json['nativeSession']?.toString() ?? '',
       runToken: json['runToken']?.toString() ?? '',
       elevated: json['elevated'] as bool? ?? false,
@@ -172,7 +179,7 @@ class TrosServiceInstallResult {
 /// Authenticated loopback HTTP/JSON IPC client for `tros-service.exe`.
 /// Reuses a persistent keep-alive `HttpClient` to minimize socket churn.
 class WindowsServiceClient {
-  static const expectedServiceVersion = '1.6.2';
+  static const expectedServiceVersion = '1.7.0';
 
   WindowsServiceClient({
     this.port = 20899,
@@ -228,6 +235,7 @@ class WindowsServiceClient {
       req.headers.contentType = ContentType.json;
       req.write(jsonEncode({
         'pid': pid, 'gateway': allowGateway, 'session': session,
+        'wireless': true,
         if (peer != null) 'peer': peer.$1,
         if (peer != null) 'port': peer.$2,
       }));

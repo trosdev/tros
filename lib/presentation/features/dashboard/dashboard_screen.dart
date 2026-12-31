@@ -509,7 +509,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
               ctrl.openSetup();
             } else if (selectedProfile == null) {
               _openAddDropdown();
-            } else if (phase.isActive) {
+            } else if (phase.isActive || phase == VpnPhase.recovering) {
               unawaited(ctrl.toggleConnection());
             } else {
               widget.onStartConnection(selectedProfile.id);

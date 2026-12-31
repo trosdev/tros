@@ -58,7 +58,7 @@ class _ConnectionControlState extends State<ConnectionControl>
   bool _focus = false;
   bool _keyboard = false;
   // A visible window can receive input before its animation state catches up.
-  bool get _enabled => !widget.phase.isBusy;
+  bool get _enabled => !widget.phase.isBusy || widget.phase == VpnPhase.recovering;
   bool get _locked => widget.phase.isActive && widget.requireHoldToStop;
 
   @override
@@ -196,11 +196,12 @@ class _ConnectionControlState extends State<ConnectionControl>
   Widget build(BuildContext context) {
     final p = context.mono;
     final str = TrosStrings.of(context);
-    final busy = widget.phase.isBusy;
+    final busy = !_enabled;
     final active = widget.phase.isActive;
     final label = switch (widget.phase) {
       VpnPhase.preparing => str.isEn ? 'Preparing' : 'Подготовка',
       VpnPhase.connecting => str.isEn ? 'Connecting' : 'Соединяем',
+      VpnPhase.recovering => str.isEn ? 'Cancel' : 'Отменить',
       VpnPhase.switching => str.isEn ? 'Switching' : 'Смена узла',
       VpnPhase.disconnecting => str.isEn ? 'Disconnecting' : 'Остановка',
       VpnPhase.connected =>

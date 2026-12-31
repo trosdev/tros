@@ -141,6 +141,22 @@ class RoutingPolicy {
         'Use remote DNS without FakeIP, one server and no rules except an IP/CIDR include list with AmneziaWG.',
       );
     }
+    final processes = [
+      if (s.routingMode == RoutingMode.rule && s.splitTunnelMode != SplitTunnelMode.disabled)
+        ...s.splitTunnelApps,
+      for (final r in active)
+        if (r.matchType == RuleMatchType.processName) ...r.effectivePatterns,
+    ];
+    for (final pattern in processes.where(RoutingRule.isProcessPath)) {
+      if (RoutingRule.processPattern(pattern).isEmpty) {
+        return msg('Нужен полный путь к .exe или папке с / в конце.',
+            'Use an absolute .exe path or end a folder path with /.');
+      }
+      if (core != VpnCoreType.xray || !tun || s.xrayTunMode != XrayTunMode.native) {
+        return msg('Для полных путей и папок выберите прямой Xray TUN или укажите только имя .exe.',
+            'For full paths or folders select Native Xray TUN, or use the .exe name only.');
+      }
+    }
     if (core == VpnCoreType.xray && !tun && apps) {
       return msg(
         'Для правил приложений Xray нужен режим TUN.',

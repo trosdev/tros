@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -225,8 +226,20 @@ void main() {
     final series = Latencies([null, for (int i = 100; i >= 1; i--) i]);
     expect([series.median, series.p95, series.p99], [50, 95, 99]);
     final r = NetworkReport(_setup(), const [
-      NetworkPoint(second: 0, path: 10, echo: true, sent: 10, retrans: 1),
-      NetworkPoint(second: 2, path: 12, echo: false, sent: 90, retrans: 1),
+      NetworkPoint(
+        second: 0,
+        path: 10,
+        echo: EchoReading.received(10),
+        sent: 10,
+        retrans: 1,
+      ),
+      NetworkPoint(
+        second: 2,
+        path: 12,
+        echo: EchoReading.timeout(),
+        sent: 90,
+        retrans: 1,
+      ),
       NetworkPoint(second: 4, failed: true),
       NetworkPoint(second: 6, path: 50),
       NetworkPoint(second: 12, path: 100),
@@ -355,6 +368,110 @@ void main() {
     expect(EchoEndpoint.parse('1.1.1.1:65535')?.port, 65535);
   });
 
+  test('reused echo ignores old nonces, ignores incorrect replies and cancels without a loss', () async {
+    final addr = InternetAddress.loopbackIPv4;
+    final socket = await RawDatagramSocket.bind(addr, 0);
+    addTearDown(socket.close);
+    final client = EchoSocket(addr, addr, socket.port);
+    addTearDown(client.close);
+    final ports = <int>{};
+    Datagram? first;
+    final pending = Completer<void>();
+    var count = 0;
+    socket.writeEventsEnabled = false;
+    socket.listen((event) {
+      final d = socket.receive();
+      if (d == null) return;
+      count++;
+      ports.add(d.port);
+      first ??= d;
+      if (count == 3) {
+        pending.complete();
+        return;
+      }
+      socket.send([1, 2, 3], d.address, d.port);
+      socket.send(first!.data, d.address, d.port);
+    });
+    final cancel = Completer<void>();
+    final one = await client.probe(cancel.future);
+    expect(one?.ms, greaterThan(0));
+    final two = await client.probe(
+      cancel.future,
+      timeout: const Duration(milliseconds: 120),
+    );
+    expect(two, isNotNull);
+    expect(two!.ms, isNull);
+    final three = client.probe(cancel.future);
+    await pending.future.timeout(const Duration(seconds: 2));
+    cancel.complete();
+    expect(await three, isNull);
+    expect(ports, hasLength(1));
+    expect(client.ready, isFalse);
+  });
+
+  test(
+    'independent UDP series, loss streaks, Wi-Fi correlation and TCP tail',
+    () {
+      NetworkReport report(bool wifi) => NetworkReport(
+        _setup(echo: 12),
+        List.generate(120, (i) {
+          final bad = i >= 80 && i <= 84;
+          return NetworkPoint(
+            second: i * 2,
+            path: 30,
+            gateway: bad && wifi ? 70 : 2,
+            dns: 1,
+            tls: 25,
+            connect: 4,
+            wifi: WifiSample(bad && wifi ? 40 : 95),
+            echo: EchoReading.received(10 + i % 2),
+            reused: bad
+                ? const EchoReading.timeout()
+                : EchoReading.received(18 + i % 3),
+            socketMs: [10, 11, 12],
+            socketMax: i == 103 ? 2344 : 14,
+            systemCpu: i == 4 ? 92 : 15,
+          );
+        }),
+        240,
+      );
+      final r = report(false);
+      expect(r.finding, NetworkFinding.udp);
+      expect(
+        NetworkReport(
+          _setup(echo: 12),
+          List.filled(15, const NetworkPoint(second: 1, path: 12)),
+          30,
+        ).finding,
+        NetworkFinding.insufficient,
+      );
+      expect(report(true).finding, NetworkFinding.wifi);
+      expect(r.streak(true), 5);
+      expect(r.streak(false), 0);
+      expect([r.echoCount, r.echoMisses, r.newJitter], [240, 5, 1]);
+      expect(r.reusedJitter, inInclusiveRange(1, 2));
+      expect(r.peakSystemCpu, 92);
+      expect(r.sockets.p99, 12);
+      expect(r.worstSocket?.second, 206);
+      expect(r.export()['worstSocketMs'], 2344);
+      expect(r.tls.p95, 25);
+      final host = HostCounters.fromJson({
+        'socketMs': [-1, 0, 45, 99999, 'private'],
+        'wifi': {
+          'quality': 87,
+          'rssi': -57,
+          'phy': 10,
+          'ssid': 'private',
+          'band': 'private',
+        },
+      });
+      expect(host.socketMs, [0, 45]);
+      expect(host.wifi?.standard, 'Wi-Fi 6');
+      expect(jsonEncode(host.wifi?.export()), isNot(contains('private')));
+      expect(WifiSample.parse({'quality': 120}), isNull);
+    },
+  );
+
   test('in-flight check cannot overlap or update after cancellation', () async {
     int calls = 0;
     bool cancelled = false;
@@ -366,7 +483,7 @@ void main() {
         calls++;
         await cancel;
         cancelled = true;
-        return (host: const HostCounters(), path: 1, failed: false, echo: null);
+        return const DiagnosticResult(host: HostCounters(), path: 1);
       },
     );
     final work = run.tick();
@@ -392,12 +509,7 @@ void main() {
           elapsed: () => Duration(seconds: second),
           sample: (_) async {
             if (second == 2) throw const SocketException('unavailable');
-            return (
-              host: const HostCounters(),
-              path: 20,
-              failed: false,
-              echo: null,
-            );
+            return const DiagnosticResult(host: HostCounters(), path: 20);
           },
         );
         run.observeSpeed(120, 25);

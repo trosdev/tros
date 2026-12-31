@@ -273,7 +273,7 @@ void main() {
   );
 
   testWidgets(
-    'either target invokes the same action and busy states block both',
+    'both targets allow cancelling recovery and block other busy states',
     (t) async {
       await show(t, VpnPhase.disconnected, hasProfile: false);
       expect(find.text('Add profile'), findsOneWidget);
@@ -282,18 +282,23 @@ void main() {
       expect(find.text('Connect'), findsOneWidget);
       await t.tap(find.byKey(button));
       expect(taps, 2);
-      for (final phase in VpnPhase.values.where((p) => p.isBusy)) {
+      for (final phase in VpnPhase.values.where((p) => p.isBusy && p != VpnPhase.recovering)) {
         await show(t, phase);
         await t.tap(find.byKey(knot));
         await t.tap(find.byKey(button));
         expect(taps, 2);
         expect(rope(t).phase, phase);
       }
+      await show(t, VpnPhase.recovering);
+      expect(find.text('Cancel'), findsOneWidget);
+      await t.tap(find.byKey(knot));
+      await t.tap(find.byKey(button));
+      expect(taps, 4);
       await show(t, VpnPhase.connected);
       expect(rope(t).phase, VpnPhase.connected);
       expect(find.text('Disconnect'), findsOneWidget);
       await t.tap(find.byKey(knot));
-      expect(taps, 3);
+      expect(taps, 5);
       await show(t, VpnPhase.error);
       expect(find.text('Try again'), findsOneWidget);
       await t.pumpAndSettle();

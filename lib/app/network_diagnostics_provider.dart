@@ -82,16 +82,18 @@ class NetworkDiagnostics extends Notifier<DiagnosticState> {
         ? last
         : state.previous;
     _session = runtime.sessionKey;
+    final sampler = NetworkSampler(
+      setup: setup,
+      getCounters: session.hostMetrics
+          ? ctrl.readNetworkMetrics
+          : () async => null,
+      testUrl: testUrl,
+      echo: echo,
+    );
     _run = DiagnosticRun(
       setup: setup,
-      sample: sampleNetwork(
-        setup: setup,
-        getCounters: session.hostMetrics
-            ? ctrl.readNetworkMetrics
-            : () async => null,
-        testUrl: testUrl,
-        echo: echo,
-      ),
+      sample: sampler.sample,
+      onStop: sampler.close,
       onUpdate: (report) {
         if (!ref.mounted) return;
         if (!report.running) {

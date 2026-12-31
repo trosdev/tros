@@ -8,6 +8,7 @@ enum VpnPhase {
   disconnected('DISCONNECTED', 'Отключено'),
   preparing('PREPARING', 'Подготовка конфига'),
   connecting('CONNECTING', 'Подключение'),
+  recovering('RECOVERING', 'Восстановление соединения'),
   connected('CONNECTED', 'Подключено'),
   disconnecting('DISCONNECTING', 'Остановка ядра'),
   switching('SWITCHING', 'Изолированное переключение'),
@@ -21,6 +22,7 @@ enum VpnPhase {
   bool get isBusy =>
       this == VpnPhase.preparing ||
       this == VpnPhase.connecting ||
+      this == VpnPhase.recovering ||
       this == VpnPhase.disconnecting ||
       this == VpnPhase.switching;
 

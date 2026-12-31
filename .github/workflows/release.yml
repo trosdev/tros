@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Версия релиза (например, v0.3.0-beta)"
+        description: "Версия релиза (например, v0.4.0-beta)"
         required: true
-        default: "v0.3.0-beta"
+        default: "v0.4.0-beta"
         type: string
 
 permissions:
@@ -177,7 +177,10 @@ jobs:
       # --------------------------------------------------
 
       - name: Test tros-service
-        run: go -C native/windows_service test -count=1 ./...
+        run: |
+          go -C native/windows_service vet ./...
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go -C native/windows_service test -count=1 ./...
 
       - name: Build tros-service
         env:
@@ -211,14 +214,44 @@ jobs:
       - name: Install Flutter dependencies
         run: flutter pub get --enforce-lockfile
 
-      - name: Check updates, Windows component setup and network diagnostics
-        run: flutter test --no-pub test/app_update_test.dart test/windows_setup_test.dart test/network_diagnostics_test.dart test/xray_native_tun_test.dart test/stability_test.dart
+      - name: Analyze Flutter application
+        run: flutter analyze --no-pub
+
+      - name: Prepare isolated Xray fixtures for Windows tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Add-XrayFixture([string]$Version, [string]$Digest, [string]$Variable) {
+            $dir = Join-Path $env:RUNNER_TEMP "xray-$Version"
+            $url = "https://github.com/XTLS/Xray-core/releases/download/v$Version/Xray-windows-64.zip"
+            Invoke-WebRequest -Uri $url -OutFile "$dir.zip" -MaximumRetryCount 3 -TimeoutSec 120
+            if ((Get-FileHash -LiteralPath "$dir.zip" -Algorithm SHA256).Hash -ne $Digest) {
+              throw "Xray $Version fixture checksum mismatch"
+            }
+            Expand-Archive -LiteralPath "$dir.zip" -DestinationPath $dir
+            $binary = Join-Path $dir 'xray.exe'
+            $banner = & $binary version
+            if ($LASTEXITCODE -ne 0 -or ($banner -join ' ') -notlike "Xray $Version *") {
+              throw "Unexpected Xray version for $Variable"
+            }
+            "$Variable=$binary" | Out-File -FilePath $env:GITHUB_ENV -Append
+          }
+          Add-XrayFixture '26.12.22' '911102b2e68f91e38c44a54081657c25c586a1f4119a809b68e24c2e382a369d' 'TROS_TEST_XRAY_EXE'
+          Add-XrayFixture '26.11.9' '1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d' 'TROS_TEST_XRAY_LEGACY'
+
+      - name: Run Flutter suite including Xray configuration, gRPC and UDP loopback
+        run: flutter test --no-pub --concurrency=2 --reporter expanded
 
       - name: Build Flutter application
         run: >-
           flutter build windows --release --no-pub
           "--dart-define=TROS_UPDATE_PUBLIC_KEY=$env:TROS_UPDATE_PUBLIC_KEY"
           "--dart-define=TROS_UPDATE_VERSION=$env:APP_VERSION"
+
+      - name: Verify firmware parser on synthetic data
+        run: |
+          cmake --build build/windows/x64 --target tros-firmware-test --config Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & '.\build\windows\x64\hardware\Release\tros-firmware-test.exe'
 
       - name: Verify release bundle
         run: |
@@ -231,6 +264,7 @@ jobs:
             'flutter_windows.dll'
             'cnativeapi.dll'
             'data/icudtl.dat'
+            'data/tros-hardware.exe'
             'data/app.so'
             'data/flutter_assets/AssetManifest.bin'
             'data/flutter_assets/assets/brand/mark.svg'
@@ -374,6 +408,7 @@ jobs:
               'cnativeapi.dll'
               'data/app.so'
               'data/icudtl.dat'
+              'data/tros-hardware.exe'
               'cores/tros-service.exe'
               'LICENSE'
             )
@@ -438,14 +473,28 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $version = $env:TAG.Substring(1)
-          $base = '0.2.2-beta'
+          $base = '0.3.0-beta'
           $old = Join-Path $env:RUNNER_TEMP 'previous-setup.exe'
-          $expected = 'b699ddef9477c27eeca84ca9c7f3955d5235cf796d664b23b85d794d033a1008'
           $url = "https://github.com/trosdev/tros/releases/download/v$base/tros-v$base-windows-x64-setup.exe"
           Invoke-WebRequest -Uri $url -OutFile $old -MaximumRetryCount 3 -TimeoutSec 90
-          if ((Get-FileHash -LiteralPath $old).Hash -ne $expected) {
-            throw 'Unexpected previous installer. Refusing to run it.'
+          if ((Get-FileHash -LiteralPath $old -Algorithm SHA256).Hash -ne '92540f86fad9028e8e1bba01eb6a904c21a9caa53d26a70ea0955fe45857e5c3') {
+            throw "Unexpected installer for v$base"
           }
+          Invoke-WebRequest -Uri "$url.sig" -OutFile "$old.sig" -MaximumRetryCount 3 -TimeoutSec 30
+          # Verify the exact old installer against the trusted update key before execution.
+          @'
+          const crypto = require('node:crypto'), fs = require('node:fs');
+          const [old, tag] = process.argv.slice(2);
+          const pub = crypto.createPublicKey({ format: 'jwk', key: {
+            kty: 'OKP', crv: 'Ed25519',
+            x: Buffer.from(process.env.TROS_UPDATE_PUBLIC_KEY, 'base64').toString('base64url')
+          }});
+          const hash = crypto.createHash('sha256').update(fs.readFileSync(old)).digest('hex');
+          const file = 'tros-' + tag + '-windows-x64-setup.exe';
+          const msg = Buffer.from(['tros-update-v1', tag, file, hash, ''].join('\n'));
+          if (!crypto.verify(null, msg, pub, fs.readFileSync(old + '.sig'))) process.exit(1);
+          '@ | node - $old "v$base"
+          if ($LASTEXITCODE -ne 0) { throw 'Previous installer signature verification failed.' }
 
           $bundle = "dist/tros-$env:TAG-windows-x64"
           $setup = (Resolve-Path -LiteralPath "$bundle-setup.exe").Path
@@ -540,7 +589,7 @@ jobs:
           Assert-TrosInstall $version
           $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut("$env:PUBLIC\Desktop\tros.lnk")
           if ($shortcut.TargetPath -ne $exe) { throw 'Desktop shortcut points to another copy.' }
-          foreach ($part in @('tros.exe', 'data\app.so', 'cores\tros-service.exe')) {
+          foreach ($part in @('tros.exe', 'data\app.so', 'data\tros-hardware.exe', 'cores\tros-service.exe')) {
             if ((Get-FileHash -LiteralPath "$app\$part").Hash -ne
                 (Get-FileHash -LiteralPath "$reference\$part").Hash) {
               throw "Installed file does not match the release bundle: $part"

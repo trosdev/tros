@@ -34,48 +34,28 @@ import 'package:tros/engine/platform/windows/windows_registry_ffi.dart';
 import 'package:tros/engine/platform/windows/windows_service_client.dart';
 import 'package:tros/engine/telemetry/xray_grpc_stats_client.dart';
 
-String _resolveLiveCoresDir() {
-  final override = Platform.environment['TROS_TEST_CORES_DIR'];
-  if (override != null && override.isNotEmpty) return override;
-  final appData = Platform.environment['APPDATA'];
-  if (appData != null) {
-    final canonical = p.join(appData, 'com.tros', 'tros', 'cores');
-    if (File(p.join(canonical, 'sing-box.exe')).existsSync()) {
-      return canonical;
-    }
-  }
-  return p.join(Directory.current.path, 'native', 'cores');
-}
-
-String _resolveLiveRuleSetsDir() {
-  final override = Platform.environment['TROS_TEST_RULESETS_DIR'];
-  if (override != null && override.isNotEmpty) return override;
-  final appData = Platform.environment['APPDATA'];
-  if (appData != null) {
-    final canonical = p.join(appData, 'com.tros', 'tros', 'rulesets');
-    if (File(p.join(canonical, 'geoip-ru.srs')).existsSync()) {
-      return canonical;
-    }
-  }
-  return p.join(Directory.current.path, 'native', 'rulesets');
-}
-
 void main() {
   final serviceExe = p.join(Directory.current.path, 'native', 'cores', 'tros-service.exe');
-  final coresDir = _resolveLiveCoresDir();
-  final ruleSetsDir = _resolveLiveRuleSetsDir();
-  final hasLiveBinaries = Platform.isWindows &&
-      File(p.join(coresDir, 'sing-box.exe')).existsSync() &&
-      File(p.join(coresDir, 'xray.exe')).existsSync();
+  // Never discover or launch cores from a user's running installation.
+  final coresDir = Platform.environment['TROS_TEST_CORES_DIR']?.trim() ?? '';
+  final ruleSetsDir = Platform.environment['TROS_TEST_RULESETS_DIR']?.trim() ?? '';
+  final live = coresDir.isNotEmpty || ruleSetsDir.isNotEmpty;
 
   group('Live Windows Multi-Core Integration', () {
     late XrayConfigBuilder xray;
     bool requireCores() {
-      if (!hasLiveBinaries) markTestSkipped('Requires Windows, sing-box and Xray');
-      return hasLiveBinaries;
+      if (!live) markTestSkipped('Set TROS_TEST_CORES_DIR and TROS_TEST_RULESETS_DIR');
+      return live;
     }
+
     setUpAll(() async {
-      if (!hasLiveBinaries) return;
+      if (!live) return;
+      expect(coresDir, isNotEmpty, reason: 'Missing TROS_TEST_CORES_DIR');
+      expect(ruleSetsDir, isNotEmpty, reason: 'Missing TROS_TEST_RULESETS_DIR');
+      expect(Directory(ruleSetsDir).existsSync(), isTrue, reason: 'Missing test rulesets directory');
+      for (final name in ['sing-box.exe', 'xray.exe']) {
+        expect(File(p.join(coresDir, name)).existsSync(), isTrue, reason: 'Missing test $name');
+      }
       final version = await Process.run(p.join(coresDir, 'xray.exe'), ['version']);
       expect(version.exitCode, 0, reason: version.stderr.toString());
       xray = XrayConfigBuilder(versionText: version.stdout.toString());
@@ -114,23 +94,33 @@ void main() {
         calloc.free(handle);
         malloc.free(path);
       }
-    }, skip: !Platform.isWindows);
+    });
 
-    test('WindowsJobObject creates native job and terminates child cleanly', () async {
-      if (!Platform.isWindows) return;
+    test('Win32 process list returns unique applications without system hosts', () {
+      final running = WindowsProcessList.listRunningApps();
+      expect(running, isNotEmpty);
+      final names = running.map((name) => name.toLowerCase()).toSet();
+      expect(names, hasLength(running.length));
+      expect(names.every((name) => name.endsWith('.exe')), isTrue);
+      expect(names, isNot(contains('svchost.exe')));
+    });
+
+    test('WindowsJobObject terminates its child and releases its handle', () async {
       final job = WindowsJobObject.create();
       expect(job, isNotNull);
       expect(job!.isOpen, isTrue);
+      addTearDown(job.terminateAndClose);
 
       final proc = await Process.start('ping', ['-n', '30', '127.0.0.1']);
-      final attached = job.assignPid(proc.pid);
-      expect(attached, isTrue);
-
-      job.terminateAndClose();
-      expect(job.isOpen, isFalse);
-
-      final code = await proc.exitCode.timeout(const Duration(seconds: 3));
-      expect(code, isNotNull);
+      try {
+        expect(job.assignPid(proc.pid), isTrue);
+        job.terminateAndClose();
+        expect(job.isOpen, isFalse);
+        final code = await proc.exitCode.timeout(const Duration(seconds: 3));
+        expect(code, 0, reason: 'TerminateJobObject requests exit code 0');
+      } finally {
+        proc.kill();
+      }
     });
 
     test('Native sing-box WireGuard endpoint config passes live sing-box check', () async {
@@ -642,7 +632,7 @@ void main() {
           }
         }
       },
-      skip: !hasLiveBinaries || !File(serviceExe).existsSync(),
+      skip: !live || !File(serviceExe).existsSync(),
       timeout: const Timeout(Duration(seconds: 30)),
     );
 
@@ -884,15 +874,8 @@ void main() {
     );
 
     test(
-      'LIVE Routing parity + Inverted DNS + Block QUIC + Resolve destination + Win32 process list',
+      'LIVE Routing parity + Inverted DNS + Block QUIC + Resolve destination',
       () async {
-        // 1. Live Win32 CreateToolhelp32Snapshot FFI test on Windows
-        final running = WindowsProcessList.listRunningApps();
-        expect(running, isNotEmpty);
-        final names = running.map((name) => name.toLowerCase()).toSet();
-        expect(names, hasLength(running.length));
-        expect(names.every((name) => name.endsWith('.exe')), isTrue);
-        expect(names, isNot(contains('svchost.exe')));
 
         if (!requireCores()) return;
 
@@ -1545,12 +1528,13 @@ void main() {
             }
           }
 
-          // 4. Xray TUN mode (behind sing-box pre-core) with Include Split validates live with ZERO deprecations!
+          // 4. Validate include rules on the compatible TUN bridge.
           final xrExe = p.join(coresDir, 'xray.exe');
           final sbExe = p.join(coresDir, 'sing-box.exe');
           if (File(xrExe).existsSync() && File(sbExe).existsSync()) {
             const tunInclude = AppSettings(
               connectionMode: ConnectionMode.tun,
+              xrayTunMode: XrayTunMode.compatible,
               routingMode: RoutingMode.rule,
               splitTunnelMode: SplitTunnelMode.include,
               splitTunnelApps: ['discord.exe'],
@@ -1933,11 +1917,8 @@ rules:
     test(
       'LIVE RealDelayService launches xray.exe on conflict-free ports and completes real HTTP proxy probe + captures failure diagnostics',
       () async {
+        if (!requireCores()) return;
         final xrExe = p.join(coresDir, 'xray.exe');
-        if (!File(xrExe).existsSync()) {
-          markTestSkipped('Requires Xray');
-          return;
-        }
 
         // 1. Spin up a local HTTP 204 target AND a minimal loopback SOCKS5 relay
         //    so RealDelayService.measure() runs a real xray.exe process end-to-end

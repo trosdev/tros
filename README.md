@@ -1,7 +1,7 @@
 <h1 align="center"><img src="assets/brand/mark.svg" width="32" height="32" alt=""> tros</h1>
 
 <p align="center">
-  <strong>Windows x64</strong> · <a href="https://github.com/trosdev/tros/releases/tag/v0.3.0-beta">v0.3.0-beta</a> · <a href="https://tros.run/">tros.run</a> · <a href="LICENSE">MIT</a>
+  <strong>Windows x64</strong> · <a href="https://github.com/trosdev/tros/releases/tag/v0.4.0-beta">v0.4.0-beta</a> · <a href="https://tros.run/">tros.run</a> · <a href="LICENSE">MIT</a>
 </p>
 
 <p align="center">
@@ -15,16 +15,16 @@
 Например, браузер может работать через туннель, а Проводник — обращаться к сетевому диску напрямую.
 
 > [!IMPORTANT]
-> **v0.3.0-beta — ранняя бета-версия.** Сейчас мы проводим аудит безопасности кода.
+> **v0.4.0-beta — ранняя бета-версия.** Сейчас мы проводим аудит безопасности кода.
 > Для знакомства с клиентом рекомендуем использовать тестовый профиль. Перед публикацией логов удалите из них ключи и ссылки на подписки.
 
-### Что изменилось в v0.3.0-beta
+### Что изменилось в v0.4.0-beta
 
-- **Прямой Xray TUN.** Для одного сервера VLESS + REALITY по TCP с IPv4-адресом Xray теперь может принимать трафик Windows без промежуточного sing-box. Выберите **Настройки → Движок и ядра → Xray TUN**. По умолчанию остаётся **Совместимый** режим.
-- **Три режима маршрутизации.** Выбирайте «По правилам», «Весь трафик» или «Строгая приватность». В строгом режиме tros отключает прямые исключения и доступ к локальной сети, использует удалённый DNS и проверяет защиту Windows до подключения. Автоматический переход на другое ядро отключён.
-- **Диагностика сети.** Откройте **Логи → Диагностика сети**, чтобы увидеть активное ядро, режим и причину выбора. Запустите замер на 5, 15 или 30 минут. Сравните задержку, джиттер и редкие всплески по p95 и p99. Отчёт остаётся в памяти приложения.
-- **Статистика Xray.** В прямом TUN скорость, график, объём трафика и счётчики в трее получают данные через локальный gRPC. Просмотр и закрытие отдельных соединений по-прежнему требуют Clash API.
-- **Служба Windows 1.6.2.** Клиент проверяет, какому сеансу принадлежат процессы, фильтры и измерения. Ответ от предыдущего запуска больше не должен останавливать новый сеанс. Служба также передаёт показатели загрузки процессора, памяти и повторных передач TCP.
+- **Прямой Xray TUN.** Добавили совместимые профили VLESS + REALITY по gRPC и XHTTP, закрепление IPv4 для доменов, ручные цепочки и локальные порты прокси. По умолчанию выбран совместимый режим.
+- **Маршруты и DNS.** Проверяйте выбор маршрута до подключения. Для прямого TUN можно задать резервный DNS, время ожидания и исключения из FakeDNS.
+- **Восстановление соединения.** Служба Windows 1.7.0 сообщает о смене сети и выходе из сна. Клиент перепроверяет туннель и может повторить подключение к тому же серверу.
+- **Мой компьютер.** Откройте **Настройки → Устройство**, чтобы увидеть комплектующие и скопировать краткую сводку без идентификаторов.
+- **Диагностика сети.** В логах появились длительность DNS, TCP и TLS по отдельности, пики задержки TCP, показатели Wi-Fi и сравнение новых и повторных запросов UDP Echo.
 
 > [!WARNING]
 > Включение строгой приватности сразу активирует Kill Switch. Интернет остаётся заблокированным и после отключения туннеля, пока служба работает. Чтобы вернуть обычный доступ, выйдите из строгого режима и отдельно выключите Kill Switch.
@@ -54,7 +54,12 @@
 
 В Windows x64 можно передать TUN самому Xray без промежуточного SOCKS5. По умолчанию сохраняется **Совместимый** режим. Выбор в **Настройки → Движок и ядра → Xray TUN** действует со следующего подключения.
 
-Для прямого режима нужны Xray 26.12.22+, Wintun x64 0.14.1 и служба tros 1.6.1+. Выберите один профиль VLESS + REALITY по TCP с IPv4-адресом сервера. Поддерживаются IPv4 и двойной стек, строгая маршрутизация и MTU 1280–9000. Для цепочек, групп автовыбора, наборов .srs и дополнительных входящих портов доступен совместимый режим. В режиме **Авто** клиент объясняет, почему потребуется связка sing-box → Xray.
+Для прямого режима нужны Xray 26.12.22+, Wintun x64 0.14.1 и служба tros 1.6.1+. Для всех возможностей этой версии обновите службу до **1.7.0**. Используйте IPv4 или двойной стек, строгую маршрутизацию и MTU 1280–9000.
+
+- Поддерживаются VLESS + REALITY по TCP, а также gRPC и XHTTP без Vision. Профилям с дополнительной конфигурацией XHTTP нужен совместимый режим. Для доменного имени закрепите публичный IPv4 сервера. SNI сохраняется. При смене адреса обновите привязку вручную.
+- Автовыбор в прямом TUN использует сохранённые результаты проверки задержки и выбирает совместимый сервер при запуске. Ручная цепочка может включать до трёх совместимых узлов. WARP, балансировка и внешние наборы `.srs` требуют совместимого режима. Строгая приватность работает с одним сервером.
+- Служба 1.7.0 поддерживает пару локальных портов SOCKS и HTTP на `127.0.0.1`. Открывать их для локальной сети нельзя. В режиме «Авто» клиент объясняет, когда потребуется связка sing-box → Xray.
+- **Проверка маршрута** в разделе маршрутизации показывает действие правил Xray без отправки запроса. Для точного ответа иногда нужны данные процесса, адрес назначения или база GeoIP/GeoSite. В таких случаях результат обозначен как неопределённый.
 
 #### Настройки → Маршрутизация
 
@@ -64,13 +69,21 @@
 | Весь трафик | Интернет через выбранный сервер. Региональные исключения, прямые маршруты Microsoft и раздельное туннелирование приостановлены. Блокировки и настройка LAN сохраняются. |
 | Строгая приватность | Прямой Xray TUN и обязательный Kill Switch. Прямые исключения и LAN отключены. Клиент не переключается на другое ядро при ошибке. |
 
-Прямой TUN отправляет запросы DNS внутри туннеля на IPv4-адрес резолвера по TCP, UDP 53 или HTTPS. Для FakeDNS требуется распознавание трафика. Не включайте одновременное разрешение IP перед маршрутизацией. Служба сбрасывает кэш Windows при запуске и остановке нативного туннеля. Параметры DNS физических адаптеров клиент не переписывает.
+Прямой TUN отправляет запросы DNS внутри туннеля на IPv4-адрес резолвера по TCP, UDP 53 или HTTPS. Для FakeDNS требуется распознавание трафика. Не включайте одновременное разрешение IP перед маршрутизацией. Служба сбрасывает кэш Windows при запуске и остановке нативного туннеля. Параметры DNS физических адаптеров клиент не переписывает. Можно указать запасной резолвер и время ожидания, запросить оба резолвера параллельно или оставить один. При параллельной проверке домен видят оба. Для отдельных доменов можно запросить реальные адреса вместо FakeDNS.
 
-В строгом режиме используется удалённый DNS. Служба разрешает Xray внешний TCP-сеанс только с адресом и портом выбранного сервера. Перед подключением проверяются фильтры Windows, маршруты, DNS и TLS. Адрес проверки берётся из настроенного HTTPS URL или используется `www.gstatic.com`. В строгом режиме клиент повторяет проверку каждые 30 секунд и останавливает сеанс после двух неудач подряд. Недоступность проверочного узла тоже может привести к остановке.
+В строгом режиме служба разрешает Xray внешний TCP-сеанс только с адресом и портом выбранного сервера. Перед подключением проверяются фильтры Windows, маршруты, DNS и TLS. Основная проверка использует узел из настроенного HTTPS URL или `www.gstatic.com`. При сетевой ошибке возможна вторая попытка с другим HTTPS-узлом, по умолчанию `www.cloudflare.com`. Резервный адрес можно отключить.
+
+В строгом режиме или при включённом восстановлении прямой TUN проверяет соединение каждые 30 секунд и после сетевых событий. После двух неудач клиент пытается восстановить прежнее соединение либо останавливает его. При включённом восстановлении допускается до трёх повторов за две минуты. Нужны подтверждение сеанса и согласованное состояние защиты. Кнопка отключения отменяет повторы. Для блокировки трафика во время разрыва включите Kill Switch.
 
 Для режима **Весь трафик** включите TUN. Если в старых настройках остался системный или локальный прокси, клиент попросит выбрать TUN перед запуском. В [правилах процессов Xray](https://xtls.github.io/en/config/routing.html) важен регистр. Если имя приложения было сохранено в нижнем регистре и правило не срабатывает, выберите исполняемый файл заново. Для установки обновления из клиента сначала отключите туннель и выйдите из строгого режима.
 
 **Чтобы вернуть обычный доступ в интернет**, выйдите из строгого режима в разделе «Маршрутизация», затем отдельно выключите Kill Switch. В строгом режиме блокировка сохраняется при закрытии приложения и сбое Xray, пока работает служба. При завершении самой службы [Windows снимает динамические фильтры](https://learn.microsoft.com/en-us/windows/win32/api/fwpmtypes/ns-fwpmtypes-fwpm_session0). Защита в этот промежуток не гарантируется. Сетевой режим не скрывает данные аккаунта, cookies или геолокацию, которой браузер делится с сайтом.
+
+#### Настройки → Устройство → Мой компьютер
+
+Под публичным ключом откройте нужную строку, чтобы увидеть процессор, видеокарты, плату, модули памяти, диски, адаптеры, мониторы, корпус, питание, звук и Windows. Кнопка **Обновить** повторяет запрос. Объём видеопамяти берётся из DXGI. Данные разъёмов, износа, аккумулятора и блока питания зависят от прошивки, драйвера и прав доступа. Адрес PCI показывается отдельно от названия слота.
+
+[Модуль Windows](windows/hardware) собирается вместе с клиентом, работает от имени пользователя и завершает работу после чтения. Для каждого источника есть ограничение времени. Результаты остаются в оперативной памяти и не участвуют в формировании HWID. **Скопировать характеристики** помещает в буфер только сводку без серийных номеров, UUID, MAC, SSID, имён ПК и пользователя, настроек подписки и названий аудиоустройств.
 
 #### Логи → Диагностика сети
 
@@ -78,9 +91,11 @@
 
 Запустите замер на **5, 15 или 30 минут**. Раз в две секунды клиент проверяет DNS и установку TLS-соединения с указанным узлом. В режиме «По правилам» на маршрут влияют ваши исключения. На результат влияют и сам узел, и резолвер. Джиттер здесь означает среднюю абсолютную разницу между соседними успешными замерами без пропусков. Для p95 нужно 20 ответов, для p99 нужно 100. Ошибки учитываются отдельно.
 
-Служба **1.6.2** добавляет CPU и память процессов ядер, загрузку ПК и повторы TCP по всей системе. При наличии данных отображаются RTT активных TCP-соединений ядра с IPv4-сервером и пинг локального шлюза. Проверка шлюза отключается при запрете LAN или включённом Kill Switch. Прочерк означает отсутствие данных.
+Служба **1.7.0** передаёт нагрузку ПК и ядер, память и системные повторы TCP. Отчёт разделяет DNS, установку TCP и TLS. Для активных соединений ядра с IPv4-сервером показываются распределение наблюдавшихся задержек и максимум с отметкой времени от начала замера. Один выброс не доказывает причину лагов. Пинг роутера отключён при запрете LAN или включённом Kill Switch.
 
-UDP Echo включается отдельно для собственного публичного IPv4-адреса и порта 1024–65535 при полном туннелировании. Сервер должен вернуть те же 24 случайных байта за 1,5 секунды. Доля пропущенных ответов описывает только эту пробу. Игра или голосовой чат могут вести себя иначе.
+Если Windows поддерживает [запрос качества Wi-Fi](https://learn.microsoft.com/windows/win32/api/wlanapi/ne-wlanapi-wlan_intf_opcode), клиент может сопоставить падение сигнала с задержкой до роутера. Запрос не требует геолокации. SSID и BSSID не запрашиваются. При нескольких возможных сетевых интерфейсах или отсутствии данных появится прочерк либо показатель будет пропущен.
+
+UDP Echo включается отдельно для собственного публичного IPv4-адреса и порта 1024–65535 при полном туннелировании. Сервер должен вернуть те же 24 случайных байта за 1,5 секунды. Доля пропущенных ответов описывает только эту пробу. Игра или голосовой чат могут вести себя иначе. Сначала клиент открывает один сокет, затем сравнивает его с новым сокетом в каждом цикле. В отчёте отдельно показаны задержка, джиттер и самая длинная серия пропусков. Отмена и ошибка отправки не считаются потерей пакета.
 
 **Как сравнить режимы Xray**
 
@@ -100,7 +115,7 @@ UDP Echo включается отдельно для собственного �
 | Через `*-setup.exe` | Завершите работу tros через значок в трее и запустите установщик обычным двойным щелчком. Он обновит клиент в прежней папке. Удалять текущую версию не нужно. |
 | Из портативного ZIP | Завершите работу tros, распакуйте весь архив в новую папку и обновите свой ярлык. Портативные копии остаются отдельными. |
 
-**При переходе с v0.2.0-beta** старый клиент ещё может попросить отключиться удержанием кнопки на главной. После перезапуска tros учтёт настройку автоподключения. Если вы отключились вручную и автоподключение выключено, подключитесь снова на главной.
+**Переход с v0.3.0-beta.** Сохраните прежнюю папку установки. После перезапуска проверьте в «О программе» версию службы 1.7.0 и откройте «Настройки → Устройство». Профили, подписки и выбор режима Xray TUN сохраняются. Новые параметры доступны в настройках прямого режима.
 
 > [!WARNING]
 > Во время замены файлов служба останавливается, Kill Switch приостанавливается и трафик может идти напрямую. Приостановите чувствительные передачи до восстановления соединения. После обновления из клиента tros попытается восстановить активный сеанс. Проверьте статус на главной.
@@ -115,7 +130,7 @@ UDP Echo включается отдельно для собственного �
 
 Используйте ту же пару при следующих выпусках. [Сценарий выпуска](.github/workflows/release.yml) встраивает открытый ключ в клиент и подписывает тег, имя EXE и SHA-256 установщика. Самостоятельная сборка без открытого ключа не запустит загруженный установщик.
 
-Перед публикацией GitHub Actions проверяет два пути обновления с `v0.2.2-beta` на отдельных виртуальных машинах Windows. В первом запускается обычный установщик, во втором сценарий имитирует сигнал завершения от старого клиента. Используется опубликованный установщик с фиксированным SHA-256. Для этой проверки он должен оставаться доступным в GitHub Releases. Проверка не подключается к серверам пользователя.
+Перед публикацией GitHub Actions проверяет два пути обновления с `v0.3.0-beta` на отдельных виртуальных машинах Windows. Сценарий сверяет SHA-256 предыдущего установщика с контрольной суммой в workflow и проверяет подпись Ed25519 для тега, имени файла и SHA-256. В первом тесте обновление выполняет обычный установщик, во втором имитируется подтверждение завершения клиента. Для обеих проверок нужны прежний установщик и его `.sig` в GitHub Releases. При смене исходной версии обновите и её контрольную сумму в workflow. Подключение к пользовательскому серверу не требуется.
 
 </details>
 
@@ -126,6 +141,7 @@ UDP Echo включается отдельно для собственного �
 | [Интерфейс](lib/presentation) · Flutter и Dart | Управление профилями, настройка маршрутов и диагностика. Состоянием приложения управляет Riverpod. |
 | [Оркестратор](lib/engine) · Dart | Выбирает совместимое ядро, готовит конфигурацию и управляет подключением. Поддерживает sing-box, Xray-core, Mihomo и AmneziaWG. |
 | [tros-service](native/windows_service) · Go | Служба Windows выполняет операции с повышенными правами, в том числе настраивает TUN и применяет правила Kill Switch через Windows Filtering Platform. |
+| [Мой компьютер](windows/hardware) · C++ | Отдельный модуль `data/tros-hardware.exe` читает характеристики через интерфейсы Windows. |
 
 <details>
 <summary><strong>Сборка из чистой копии репозитория</strong></summary>
@@ -170,7 +186,7 @@ if ($LASTEXITCODE -ne 0) { throw "Ошибка сборки клиента" }
 
 ```powershell
 $release = '.\build\windows\x64\runner\Release'
-foreach ($file in 'tros.exe', 'flutter_windows.dll', 'data\app.so', 'cores\tros-service.exe') {
+foreach ($file in 'tros.exe', 'flutter_windows.dll', 'data\app.so', 'data\tros-hardware.exe', 'cores\tros-service.exe') {
     if (-not (Test-Path -LiteralPath (Join-Path $release $file) -PathType Leaf)) {
         throw "В комплекте Release отсутствует $file"
     }
@@ -187,12 +203,14 @@ Start-Process -FilePath (Join-Path $release 'tros.exe') -WorkingDirectory $relea
 
 ```powershell
 flutter analyze
-flutter test test/windows_setup_test.dart test/app_update_test.dart test/network_diagnostics_test.dart test/connection_control_test.dart test/dashboard_flags_speedtest_test.dart test/rope_color_test.dart test/ui_smoke_test.dart test/widget_test.dart test/xray_native_tun_test.dart test/stability_test.dart
+flutter test --concurrency=2
 go -C native/windows_service vet ./...
 go -C native/windows_service test ./...
 ```
 
-Для проверки конфигураций и gRPC укажите пути к Xray 26.12.22 и 26.11.9 в переменных окружения `TROS_TEST_XRAY_EXE` и `TROS_TEST_XRAY_LEGACY`.
+GitHub Actions запускает все файлы тестов Flutter. Для проверок конфигураций, статистики gRPC и передачи UDP через локальную петлю Windows среда сборки загружает две версии Xray, сверяет SHA-256 и сохраняет их во временном каталоге за пределами релизного комплекта. Для повторения этих проверок локально укажите путь к Xray 26.12.22 в `TROS_TEST_XRAY_EXE`, а к Xray 26.11.9 в `TROS_TEST_XRAY_LEGACY`. Старая версия нужна только для проверки совместимости.
+
+По умолчанию тесты не ищут ядра в папке установленного клиента. Сценарии с несколькими ядрами и отдельным экземпляром службы пропускаются, пока не заданы каталоги тестовых данных.
 
 [Интеграционные тесты](test/live_multicore_integration_test.dart) запускайте отдельно на Windows без повышения прав. В `TROS_TEST_CORES_DIR` укажите каталог с копиями ядер и файлами GeoIP/GeoSite, в `TROS_TEST_RULESETS_DIR` — каталог с файлами `.srs`. Для проверки IPC нужна собранная служба в `native/cores/`. Она запускается отдельным процессом с временным каталогом данных. Для проверки реестра используется отдельный временный файл без записи в HKCU.
 
@@ -211,16 +229,16 @@ go -C native/windows_service test ./...
 For example, you can route your browser through a tunnel while File Explorer connects directly to a network drive.
 
 > [!IMPORTANT]
-> **v0.3.0-beta is an early beta.** We're currently auditing the code for security issues.
+> **v0.4.0-beta is an early beta.** We're currently auditing the code for security issues.
 > We recommend using a test profile while you explore the client. Remove keys and subscription links before sharing logs.
 
-### What's new in v0.3.0-beta
+### What's new in v0.4.0-beta
 
-- **Native Xray TUN.** Xray can now handle Windows traffic without a sing-box bridge for a single VLESS + REALITY TCP server with an IPv4 address. Choose **Settings → Engine & cores → Xray TUN**. **Compatible** remains the default.
-- **Three routing modes.** Choose Rules, All traffic or Strict privacy. Strict privacy suspends direct exceptions and LAN access, uses remote DNS and checks Windows protection before connecting. It disables automatic fallback to another core.
-- **Network diagnostics.** Open **Logs → Network diagnostics** to see the active core, mode and reason for selection. Run a 5, 15 or 30 minute session to compare latency, jitter and spikes at p95 and p99. Reports stay in memory.
-- **Xray traffic statistics.** Native TUN uses local gRPC counters for current speeds, graphs, totals and the tray tooltip. Listing and closing individual connections still requires the Clash API.
-- **Windows service 1.6.2.** The client tracks which session owns the processes, filters and measurements. A delayed response from an earlier run can no longer stop a new session. The service also provides CPU, memory and TCP retransmission metrics.
+- **Native Xray TUN.** Added compatible VLESS + REALITY profiles over gRPC and XHTTP, pinned IPv4 addresses for hostnames, manual chains and local proxy ports. Compatible mode remains the default.
+- **Routing and DNS.** Preview the route before connecting. Configure a backup resolver, a timeout and FakeDNS exceptions for native TUN.
+- **Connection recovery.** Windows service 1.7.0 reports network changes and wake events. The client can recheck the tunnel and retry the same server.
+- **My computer.** Open **Settings → Device info** to view components and copy a short summary without identifiers.
+- **Network diagnostics.** Logs now show separate DNS, TCP and TLS timing, TCP latency peaks, Wi-Fi readings and UDP Echo comparisons for new and reused sockets.
 
 > [!WARNING]
 > Strict privacy turns on Kill Switch immediately. Internet access stays blocked after disconnecting while the service is running. To restore normal access, leave Strict privacy and then turn off Kill Switch.
@@ -250,7 +268,12 @@ Some profiles, including Clash YAML, require **Mihomo**. If the download fails, 
 
 On Windows x64, Xray can handle TUN directly without a SOCKS5 bridge. **Compatible** remains the default. Changes in **Settings → Engine & cores → Xray TUN** take effect on the next connection.
 
-Native mode requires Xray 26.12.22+, Wintun x64 0.14.1 and tros service 1.6.1+. Select one VLESS + REALITY TCP profile with an IPv4 server address. IPv4 and dual stack are supported with strict routing and MTU 1280–9000. Use Compatible for chains, auto-select groups, .srs rule sets and extra listeners. **Auto** explains when it needs the sing-box → Xray bridge.
+Native mode requires Xray 26.12.22+, Wintun x64 0.14.1 and tros service 1.6.1+. Update the service to **1.7.0** for all features. Use IPv4 or dual stack, strict routing and MTU 1280–9000.
+
+- Use VLESS + REALITY over TCP, or gRPC and XHTTP without Vision. Custom XHTTP extras require Compatible mode. Pin a public IPv4 address for each hostname. The original SNI is preserved. Update pins manually when addresses change.
+- Native Auto Select uses cached latency measurements to choose a compatible server at startup. Manual chains support up to three compatible nodes. WARP, load balancing and external `.srs` sets require Compatible mode. Strict privacy requires one server.
+- Service 1.7.0 supports a pair of local SOCKS and HTTP ports on `127.0.0.1`. LAN sharing is disabled. Auto mode explains when a sing-box → Xray bridge is required.
+- **Route preview** in Routing evaluates Xray rules offline. If the destination IP, process details or GeoIP/GeoSite database are required, the preview indicates that it cannot determine the route.
 
 #### Settings → Routing
 
@@ -260,13 +283,21 @@ Native mode requires Xray 26.12.22+, Wintun x64 0.14.1 and tros service 1.6.1+. 
 | All traffic | Internet traffic uses the selected server. Regional, Microsoft and split exceptions are suspended. Blocking and LAN settings remain in effect. |
 | Strict privacy | Requires native Xray TUN and Kill Switch. No LAN, direct exceptions or automatic engine fallback. |
 
-Native TUN sends DNS through the tunnel to an IPv4 resolver over TCP, UDP port 53 or HTTPS. FakeDNS requires sniffing and cannot be combined with resolving IPs before routing. The service flushes the Windows DNS cache when starting or stopping native TUN. It leaves physical adapter DNS settings untouched.
+Native TUN sends DNS through the tunnel to an IPv4 resolver over TCP, UDP port 53 or HTTPS. FakeDNS requires sniffing and cannot be combined with resolving IPs before routing. The service flushes the Windows DNS cache when starting or stopping native TUN. It leaves physical adapter DNS settings untouched. Set a backup resolver and timeout, query both resolvers in parallel or leave a single resolver. Both resolvers see the domain in parallel mode. You can exclude specific domains from FakeDNS.
 
-Strict privacy uses remote DNS. The service restricts Xray's external TCP connections to the selected server IP and port. The client checks Windows filters, routes, DNS and TLS before reporting a connection. The TLS probe uses your configured HTTPS test host or `www.gstatic.com`. Strict mode repeats the probe every 30 seconds. Two consecutive failures stop the session, including failures caused by an unavailable probe host.
+Strict privacy restricts external Xray TCP connections to the selected server IP and port. The client checks Windows filters, routes, DNS and TLS before reporting a connection. The primary check uses the configured HTTPS test host or `www.gstatic.com`. A network failure may trigger a second HTTPS check against `www.cloudflare.com` by default. You can disable the backup host.
+
+With Strict privacy or automatic recovery enabled, native TUN checks connectivity every 30 seconds and after network events. Two consecutive failures trigger recovery or stop the session. Recovery allows up to three retries in two minutes, with verified session ownership and matching protection state. Disconnect cancels retries. Enable Kill Switch to block traffic during interruptions.
 
 **All traffic** requires TUN. If older preferences specify a system or local proxy, select TUN before connecting. [Xray process rules](https://xtls.github.io/en/config/routing.html) are case-sensitive. If an old lowercase entry does not match, select the executable again. To install an in-app update, disconnect and leave Strict privacy first.
 
 **To restore ordinary connectivity**, leave Strict privacy in Routing, then turn off Kill Switch separately. Strict mode keeps the block on after closing the app or losing Xray while the Windows service runs. [Windows removes dynamic filters](https://learn.microsoft.com/en-us/windows/win32/api/fwpmtypes/ns-fwpmtypes-fwpm_session0) when the service exits. Protection is not guaranteed during that gap. Sites can still use account data, cookies and browser location permissions.
+
+#### Settings → Device info → My computer
+
+Below the public key, select a row to inspect CPU, GPUs, motherboard, memory modules, drives, network adapters, displays, chassis, power, audio and Windows. **Refresh** requests a new snapshot. VRAM comes from DXGI. Slot names, drive wear, battery and power supply data depend on firmware, drivers and permissions. The PCI address is separate from the slot label.
+
+The bundled [Windows helper](windows/hardware) runs as the current user and exits after reading each source with a time limit. Results stay in memory and never feed into HWID. **Copy specifications** puts a short summary on the clipboard. It excludes serial numbers, UUIDs, MAC addresses, SSIDs, computer and user names, subscription settings and audio device names.
 
 #### Logs → Network diagnostics
 
@@ -274,9 +305,11 @@ The tab shows the running engine and why it was chosen. Native TUN reads cumulat
 
 Start a **5, 15 or 30 minute** session. Every two seconds tros measures DNS resolution and a TLS handshake to the configured probe host. Routing exceptions apply in Rules mode. The resolver and test host also affect the result. Jitter is the average absolute change between adjacent successful checks without gaps. The p95 and p99 metrics require 20 and 100 replies respectively. Failed checks are counted separately.
 
-Windows service **1.6.2** adds engine CPU and memory, PC load and system-wide TCP retransmissions. When available, the client displays IPv4 TCP RTT from active engine connections to the server and local gateway ping. LAN restrictions and Kill Switch disable the gateway check. A dash means no data.
+Windows service **1.7.0** reports PC and engine load, memory and system-wide TCP retransmissions. DNS, TCP connect and TLS timings are separate. For active engine connections to an IPv4 server, the report shows the distribution of observed RTTs and the highest measurement with its elapsed time. One outlier cannot establish the cause. LAN restrictions and Kill Switch disable the router ping.
 
-Optional UDP Echo requires full tunneling and your own responder on a public IPv4 address and port 1024–65535. It must echo 24 random bytes within 1.5 seconds. The missing reply rate only describes this probe. Game and voice traffic may behave differently.
+On supported systems [Windows Wi-Fi quality](https://learn.microsoft.com/windows/win32/api/wlanapi/ne-wlanapi-wlan_intf_opcode) lets the client correlate signal drops with router delays. It needs no location permission and requests no SSID or BSSID. Metrics may be absent when data is unavailable or the active interface is ambiguous.
+
+Optional UDP Echo requires full tunneling and your own responder on a public IPv4 address and port 1024–65535. It must echo 24 random bytes within 1.5 seconds. The missing reply rate only describes this probe. Game and voice traffic may behave differently. The first send opens one socket. Each subsequent cycle compares that socket with a new one. The report separates delay, jitter and consecutive misses. Cancellations and local send failures do not count as lost replies.
 
 **Compare Xray modes**
 
@@ -296,7 +329,7 @@ Use **About → Check for updates** to check manually. By default, tros checks G
 | With `*-setup.exe` | Quit tros from the system tray and double-click the installer. It updates the client in its existing folder. You can leave the current version installed. |
 | Portable ZIP | Quit tros, extract the full archive into a new folder and update your shortcut. Portable copies remain separate. |
 
-**When upgrading from v0.2.0-beta**, the old client may still ask you to hold the disconnect button on Home. After restarting, tros respects your auto-connect setting. If you disconnected manually and auto-connect is off, reconnect from Home.
+**Upgrading from v0.3.0-beta.** Keep the existing installation folder. After restart check for service 1.7.0 in About and open Settings → Device info. Profiles, subscriptions and the current Xray TUN mode are preserved. Native mode options are available under Engine & cores.
 
 > [!WARNING]
 > While Setup replaces files, the service stops and Kill Switch pauses. Traffic may go directly. Pause sensitive transfers until the connection is restored. After an in-app update, tros will try to restore an active session. Check the status on Home.
@@ -311,7 +344,7 @@ Run `node .\tool\generate_update_key.cjs` once on a trusted machine with Node.js
 
 Reuse this pair across releases. The [release workflow](.github/workflows/release.yml) embeds the public key in the client and signs the tag, installer filename and SHA-256. A custom build without the public key cannot launch a downloaded installer through the updater.
 
-Before publishing, GitHub Actions checks two upgrade paths from `v0.2.2-beta` on separate Windows runners. One runs the standalone installer. The other simulates the old client's shutdown acknowledgement. Both use the published installer with a pinned SHA-256, so keep that asset available on GitHub Releases. Neither check connects to a user's server.
+Before publishing, GitHub Actions checks two upgrade paths from `v0.3.0-beta` on separate Windows runners. It compares the previous installer's SHA-256 with the digest pinned in the workflow and verifies its Ed25519 signature over the tag, filename and SHA-256. One test runs the standalone installer. The other simulates the old client's shutdown acknowledgement. Keep the previous installer and its `.sig` available on GitHub Releases. Update the pinned digest when changing the base version. Neither check connects to a user's server.
 
 </details>
 
@@ -322,6 +355,7 @@ Before publishing, GitHub Actions checks two upgrade paths from `v0.2.2-beta` on
 | [Interface](lib/presentation) · Flutter and Dart | Lets you manage profiles, configure routes, and run diagnostics. Riverpod manages application state. |
 | [Orchestrator](lib/engine) · Dart | Selects a compatible core, prepares its configuration, and manages the connection. Supports sing-box, Xray-core, Mihomo, and AmneziaWG. |
 | [tros-service](native/windows_service) · Go | Runs privileged operations as a Windows service, including TUN setup and enforcement of Kill Switch rules through Windows Filtering Platform. |
+| [My computer](windows/hardware) · C++ | The bundled `data/tros-hardware.exe` reads hardware specifications through Windows APIs. |
 
 <details>
 <summary><strong>Build from a fresh clone</strong></summary>
@@ -366,7 +400,7 @@ if ($LASTEXITCODE -ne 0) { throw "Could not build the client" }
 
 ```powershell
 $release = '.\build\windows\x64\runner\Release'
-foreach ($file in 'tros.exe', 'flutter_windows.dll', 'data\app.so', 'cores\tros-service.exe') {
+foreach ($file in 'tros.exe', 'flutter_windows.dll', 'data\app.so', 'data\tros-hardware.exe', 'cores\tros-service.exe') {
     if (-not (Test-Path -LiteralPath (Join-Path $release $file) -PathType Leaf)) {
         throw "$file is missing from the release bundle"
     }
@@ -383,12 +417,14 @@ To move the client to another computer, copy the **entire Release folder**, incl
 
 ```powershell
 flutter analyze
-flutter test test/windows_setup_test.dart test/app_update_test.dart test/network_diagnostics_test.dart test/connection_control_test.dart test/dashboard_flags_speedtest_test.dart test/rope_color_test.dart test/ui_smoke_test.dart test/widget_test.dart test/xray_native_tun_test.dart test/stability_test.dart
+flutter test --concurrency=2
 go -C native/windows_service vet ./...
 go -C native/windows_service test ./...
 ```
 
-For configuration and gRPC checks, set `TROS_TEST_XRAY_EXE` and `TROS_TEST_XRAY_LEGACY` to the Xray 26.12.22 and 26.11.9 executables respectively.
+GitHub Actions runs every Flutter test file. For configuration checks, gRPC statistics and UDP loopback tests, the Windows runner downloads two Xray versions, verifies their SHA-256 digests and keeps them outside the release bundle. To repeat these checks locally, set `TROS_TEST_XRAY_EXE` to the Xray 26.12.22 executable and `TROS_TEST_XRAY_LEGACY` to 26.11.9. Only compatibility checks use the older binary.
+
+By default, tests never look for cores in your installed client. Multi-core and standalone service scenarios are skipped until you provide test directories.
 
 Run the [integration tests](test/live_multicore_integration_test.dart) separately in a non-elevated Windows session. Point `TROS_TEST_CORES_DIR` at copies of the cores and GeoIP/GeoSite files and `TROS_TEST_RULESETS_DIR` at the `.srs` files. The IPC test runs the service binary from `native/cores/` as a separate process with a temporary data directory. The registry test uses a private temporary hive without writing to HKCU.
 

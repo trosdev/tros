@@ -279,13 +279,14 @@ func TestUnexpectedCrashLastErrorNoDataRace(t *testing.T) {
 	m.mu.Lock()
 	m.runID = 1
 	m.activeRunID.Store(1)
-	proc, err := m.spawnCoreProcess(1, "SING-BOX", "cmd.exe", []string{"/c", "exit", "/b", "7"}, "", nil, nil)
+	proc, err := m.spawnCoreProcess(1, "XRAY", "cmd.exe", []string{"/c", "exit", "/b", "7"}, "", nil, nil)
 	if err != nil {
 		m.mu.Unlock()
 		t.Fatalf("spawnCoreProcess failed: %v", err)
 	}
 	m.procs = []*managedProc{proc}
-	m.activeCore = "sing-box"
+	m.activeCore = "xray"
+	m.nativeSession = "crashed-native"
 	m.mu.Unlock()
 
 	var wg sync.WaitGroup
@@ -310,6 +311,9 @@ func TestUnexpectedCrashLastErrorNoDataRace(t *testing.T) {
 	for time.Now().Before(deadline) {
 		st := m.Status()
 		if !st.Running && strings.Contains(st.LastError, "аварийно завершился") {
+			if st.RecoverableSession != "crashed-native" {
+				t.Fatal("crash lost the owning native session")
+			}
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -357,16 +361,22 @@ func TestWindowsSvcHandlerWaitsForReadyBeforeRunning(t *testing.T) {
 
 	close(allowReady)
 	second := <-statusCh
-	if second.State != svc.Running {
-		t.Fatalf("expected Running after readyCh closed, got %v", second.State)
+	if second.State != svc.Running || second.Accepts&svc.AcceptPowerEvent == 0 {
+		t.Fatalf("expected Running with power notifications after ready, got %v", second)
 	}
-
+	epoch := networkEpoch.Load()
+	reqCh <- svc.ChangeRequest{Cmd: svc.PowerEvent, EventType: 4}
+	reqCh <- svc.ChangeRequest{Cmd: svc.PowerEvent, EventType: 18}
+	reqCh <- svc.ChangeRequest{Cmd: svc.PowerEvent, EventType: 7}
 	reqCh <- svc.ChangeRequest{Cmd: svc.Stop}
 	third := <-statusCh
 	if third.State != svc.StopPending {
 		t.Fatalf("expected StopPending after Stop, got %v", third.State)
 	}
 	<-ctxCancelled
+	if networkEpoch.Load()-epoch != 2 {
+		t.Fatal("resume notification was lost or suspend treated as resume")
+	}
 	res := <-resCh
 	if res.ssec || res.errno != 0 {
 		t.Fatalf("expected clean exit (false, 0), got (%v, %d)", res.ssec, res.errno)

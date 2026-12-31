@@ -20,6 +20,7 @@ import '../../../domain/models/inbounds_config.dart';
 import '../../../domain/models/server_profile.dart';
 import '../../../domain/models/tls_tricks_config.dart';
 import '../../../domain/models/vpn_core_type.dart';
+import '../../../domain/models/xray_tun_plan.dart';
 import '../../../engine/contracts/core_adapter.dart';
 import '../../../engine/platform/windows/windows_autostart.dart';
 import '../../../engine/platform/windows/windows_service_client.dart';
@@ -28,6 +29,9 @@ import '../../widgets/mono_components.dart';
 import '../routing/routing_screen.dart';
 import '../routing/split_tunnel_screen.dart';
 import 'leak_check_dialog.dart';
+import 'computer_section.dart';
+import 'native_tun_dialog.dart';
+import '../../../domain/models/native_tun_options.dart';
 
 enum _SettingsSection {
   general,
@@ -1344,6 +1348,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ctrl: ctrl,
           ),
         ),
+        if (Platform.isWindows) ComputerSection(en: str.isEn),
       ],
     );
   }
@@ -2957,8 +2962,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     required TrosController ctrl,
   }) {
     final p = context.mono;
+    final native = selectedProfile != null &&
+        XrayTunPlan.explicitlyRequested(selectedProfile, s);
+    final visibleGoal = native && s.autoSelectGoal != AutoSelectGoal.firstWorking &&
+            s.autoSelectGoal != AutoSelectGoal.spread
+        ? AutoSelectGoal.fastest : s.autoSelectGoal;
     final spreadForcedUnsupported =
         s.autoSelectGoal == AutoSelectGoal.spread &&
+        !native &&
         s.globalCore != VpnCoreType.auto &&
         s.globalCore != VpnCoreType.mihomo;
 
@@ -3058,15 +3069,30 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
           ),
 
-          // 6 Hiddify 6.0 Goal radio rows
-          for (final goal in AutoSelectGoal.values)
+          if (native)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 0, 8, 12),
+              child: Text(
+                str.isEn
+                    ? 'Native TUN picks once at connection time using saved latency. For strict privacy or a chain, select a server manually.'
+                    : 'Прямой TUN выбирает сервер при подключении по сохранённой задержке. Для строгой приватности или цепочки выберите сервер вручную.',
+                style: TextStyle(fontSize: 12, color: p.fgMuted, height: 1.35),
+              ),
+            ),
+          for (final goal in native
+              ? const [AutoSelectGoal.fastest, AutoSelectGoal.firstWorking]
+              : AutoSelectGoal.values)
             _AutoSelectGoalRow(
               title: str.asGoalTitle(goal),
-              subtitle: str.asGoalSub(goal),
+              subtitle: native
+                  ? goal == AutoSelectGoal.firstWorking
+                      ? str.isEn ? 'First candidate without a recorded failure' : 'Первый узел без отмеченного сбоя'
+                      : str.isEn ? 'Lowest saved latency' : 'Минимальная сохранённая задержка'
+                  : str.asGoalSub(goal),
               icon: goalIcon(goal),
-              selected: !s.autoSelectManualOverride && s.autoSelectGoal == goal,
+              selected: !s.autoSelectManualOverride && visibleGoal == goal,
               dimmedSelected:
-                  s.autoSelectManualOverride && s.autoSelectGoal == goal,
+                  s.autoSelectManualOverride && visibleGoal == goal,
               onTap: () => ctrl.selectAutoSelectGoal(goal),
             ),
 
@@ -3078,32 +3104,31 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
           ),
 
-          Divider(color: p.border, height: 1),
-          const SizedBox(height: 8),
-
-          // Test servers every
-          _SettingRow(
-            icon: Icons.timer_outlined,
-            title: str.asTestEveryTitle,
-            subtitle: str.asTestEverySub(
-              s.autoSelectIntervalMinutes,
-              s.autoSelectGoal,
+          if (!native) ...[
+            Divider(color: p.border, height: 1),
+            const SizedBox(height: 8),
+            _SettingRow(
+              icon: Icons.timer_outlined,
+              title: str.asTestEveryTitle,
+              subtitle: str.asTestEverySub(
+                s.autoSelectIntervalMinutes,
+                s.autoSelectGoal,
+              ),
+              onTap: () => _showAutoSelectIntervalDialog(
+                context,
+                s: s,
+                str: str,
+                ctrl: ctrl,
+              ),
             ),
-            onTap: () => _showAutoSelectIntervalDialog(
-              context,
-              s: s,
-              str: str,
-              ctrl: ctrl,
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+              child: Text(
+                str.asJitterFootnote,
+                style: TextStyle(fontSize: 12, color: p.fgSubtle, height: 1.35),
+              ),
             ),
-          ),
-
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-            child: Text(
-              str.asJitterFootnote,
-              style: TextStyle(fontSize: 12, color: p.fgSubtle, height: 1.35),
-            ),
-          ),
+          ],
         ],
       ),
     );
@@ -3504,11 +3529,26 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   : en ? 'Use Xray directly when the profile and components support it.'
                        : 'Прямой TUN, если профиль и компоненты его поддерживают.',
               XrayTunMode.native => plan?.reason ?? (en
-                  ? 'Xray handles TUN directly. Requires Xray 26.12.22+, Wintun and service 1.6.1+.'
-                  : 'TUN работает напрямую через Xray. Нужны Xray 26.12.22+, Wintun и служба 1.6.1+.'),
+                  ? 'Requires Xray 26.12.22+, Wintun and service 1.6.1+. For network events, core recovery and local proxy ports, use service 1.7.0+.'
+                  : 'Нужны Xray 26.12.22+, Wintun и служба 1.6.1+. Для отслеживания смены сети, перезапуска ядра и локальных портов нужна служба 1.7.0+.'),
             },
             style: TextStyle(fontSize: 12, color: plan?.blocked == true ? p.statusAmber : p.fgMuted),
           ),
+          if (s.effectiveForCore.xrayTunMode != XrayTunMode.compatible)
+            _SettingRow(
+              icon: Icons.tune_rounded,
+              title: en ? 'Native TUN settings' : 'Параметры прямого TUN',
+              subtitle: en ? 'Recovery, DNS and server addresses' : 'Восстановление, DNS и адреса серверов',
+              onTap: () async {
+                final options = await showDialog<NativeTunOptions>(
+                  context: context,
+                  builder: (_) => NativeTunDialog(settings: s),
+                );
+                if (options != null && context.mounted) {
+                  await ctrl.updateSettings(ref.read(trosProvider).settings.copyWith(nativeTun: options));
+                }
+              },
+            ),
           if (app.runtime.phase.isActive)
             Text(
               en ? 'Changes apply on the next connection.' : 'Изменения вступят в силу при следующем подключении.',

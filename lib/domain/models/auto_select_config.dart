@@ -5,6 +5,7 @@ import 'routing_rule.dart';
 import 'server_profile.dart';
 import 'vpn_core_type.dart';
 import 'vpn_protocol.dart';
+import 'xray_tun_plan.dart';
 
 /// Hiddify 6.0 goal-based automatic server selection strategies.
 enum AutoSelectGoal {
@@ -230,6 +231,21 @@ class AutoSelectDecision {
 class AutoSelectPoolResolver {
   const AutoSelectPoolResolver._();
 
+  /// Native TUN selects once from saved measurements. No direct probes,
+  /// live balancing or in-session changes of the protected endpoint.
+  static ServerProfile? nativeInitial(
+    ServerProfile anchor, AppSettings settings, AutoSelectPool? pool,
+  ) {
+    if (pool == null || !pool.isMultiNode || pool.goal == AutoSelectGoal.spread ||
+        pool.resolvedCore != VpnCoreType.xray || settings.strictPrivacy ||
+        settings.autoSelectManualOverride || settings.hasChainEnabled ||
+        !XrayTunPlan.explicitlyRequested(anchor, settings)) {
+      return null;
+    }
+    return pool.candidates.where((p) => p.id == pool.initialProfileId &&
+        XrayTunPlan.supportsNode(p, settings)).firstOrNull;
+  }
+
   static const int maxSpreadMembers = 3;
 
   static AutoSelectPool? resolve({
@@ -341,8 +357,11 @@ class AutoSelectPoolResolver {
           'Менее 2 узлов совместимы с Mihomo для «Распределения» — используется «Самый стабильный».';
     }
 
-    final candidates =
-        eligible.where((p) => isCompatible(p, resolvedCore)).toList();
+    final native = XrayTunPlan.explicitlyRequested(anchorProfile, settings) &&
+        resolvedCore == VpnCoreType.xray && goal != AutoSelectGoal.spread &&
+        !settings.hasChainEnabled && !settings.strictPrivacy;
+    final candidates = eligible.where((p) => isCompatible(p, resolvedCore) &&
+        (!native || XrayTunPlan.supportsNode(p, settings))).toList();
     if (candidates.length < 2) return null;
 
     // 4. Pick initial active node.
